@@ -1,0 +1,833 @@
+#!/usr/bin/env python3
+"""Set up Rex on Omarchy, pair devices with it, and run the button menu.
+
+The bar widget calls this for everything it does. Pairing links and sign-in links
+are secrets: they go straight to the QR code or the browser, and are never
+printed, logged or saved.
+"""
+import fcntl, json, os, re, shlex, shutil, subprocess, sys, time, tomllib
+from pathlib import Path
+
+sys.dont_write_bytecode = True  # Writing in the plugin's folder would reload the bar.
+import agents
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "omarchy-rex"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+UNITS = CONFIG / "systemd/user"
+PLUGIN = Path(__file__).resolve().parent.parent
+PLUGIN_ID = json.loads((PLUGIN / "manifest.json").read_text())["id"]
+INSTALLED = CONFIG / "omarchy/plugins" / PLUGIN_ID
+MENU_CONFIG = CONFIG / "omarchy-rex/menu.toml"
+# Rex has no way to choose an icon, so the name carries one.
+MENU_SESSION = "🎛️ Omarchy"
+MENU_TAB = "Omarchy menu"
+MENU_UNIT = "omarchy-rex-menu.service"
+DROPIN = UNITS / "rex.service.d/tailscale.conf"
+DROPIN_MARK = "# Keeps Rex on your private Tailscale network after a restart."
+INSTALL_PAGE = "https://www.superlogical.com/rex/docs/linux/installation#install"
+DNS_PAGE = "https://login.tailscale.com/admin/dns"
+MACHINES_PAGE = "https://login.tailscale.com/admin/machines"
+DEVICE_ID = re.compile(r"nodekey:[0-9a-f]{64}")
+
+
+class Failed(Exception):
+    """A problem to show to the person, in words."""
+
+
+def clean(text, limit=64):
+    """Names that devices choose for themselves: one short, printable line."""
+    return "".join(c for c in str(text or "") if c.isprintable())[:limit].strip()
+
+
+def rex_command(*args):
+    # OMARCHY_REX_SERVER points the tests at a server of their own.
+    server = os.environ.get("OMARCHY_REX_SERVER")
+    return ["rex", *(["-S", server, "--autostart=false"] if server else []), *args]
+
+
+def run(*cmd, timeout=45):
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 1, "", str(e.__class__.__name__))
+
+
+def rex(*args, timeout=45):
+    r = run(*rex_command(*args), timeout=timeout)
+    if r.returncode:
+        raise Failed(clean(r.stderr.strip().splitlines()[0] if r.stderr.strip() else "Rex did not answer", 200))
+    return r.stdout
+
+
+def api(method, **params):
+    out = rex("--timeout", "40s", "api", "call", method, *([json.dumps(params)] if params else []))
+    return json.loads(out) if out.strip() else {}
+
+
+def systemctl(*args):
+    return run("systemctl", "--user", *args)
+
+
+# --- Status -----------------------------------------------------------------
+
+def tailscale_step(ts):
+    """The one thing the person has to do next to use Tailscale, or ready or off."""
+    state, error = ts.get("state"), ts.get("error") or ""
+    if ts.get("allow_tailnet_members"):
+        return "members"
+    if "HTTPS certificates are off" in error or "MagicDNS" in error:
+        return "https"
+    if error:
+        return "error"
+    if state in (None, "", "disabled"):
+        return "off"
+    if state == "needs_login":
+        return "login"
+    if state == "needs_machine_approval":
+        return "approve"
+    if state == "running" and (ts.get("https") or {}).get("state") == "available":
+        return "ready"
+    return "wait"
+
+
+def lock_path():
+    return os.environ.get("OMARCHY_REX_LOCK") or str(RUNTIME / "omarchy-rex-menu.lock")
+
+
+def menu_running():
+    try:
+        with open(lock_path(), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
+def repo_dropped():
+    """Omarchy's pacman refresh removes the line that lets Rex update."""
+    try:
+        return Path("/etc/pacman.d/rex.conf").exists() and \
+            not re.search(r"^\s*Include\s*=\s*/etc/pacman\.d/rex\.conf", Path("/etc/pacman.conf").read_text(), re.M)
+    except OSError:
+        return False
+
+
+def status():
+    result = {"installed": bool(shutil.which("rex")), "running": False, "boot": False, "updates": True,
+              "menu": False, "error": "", "devices": [], "tailnet": [],
+              "pairing": {"open": False, "request": None}, "tailscale": {"step": "off", "account": "", "error": ""}}
+    if not result["installed"]:
+        return result
+    result["boot"] = systemctl("is-enabled", "rex.service").stdout.strip() == "enabled"
+    result["updates"] = not repo_dropped()
+    result["menu"] = menu_running()
+    try:
+        s = api("server.status")
+    except (Failed, ValueError) as e:
+        result["error"] = str(e)
+        return result
+    result["running"] = True
+    pairing, ts = s.get("pairing") or {}, s.get("tailscale") or {}
+    result["devices"] = [{"id": d["id"], "name": clean(d.get("name")), "connected": bool(d.get("connected")),
+                          "since": clean(d.get("paired_at"))[:10]}
+                         for d in (pairing.get("devices") or [])[:50] if DEVICE_ID.fullmatch(d.get("id", ""))]
+    asked = pairing.get("request")
+    result["pairing"] = {"open": bool(pairing.get("open_until")), "error": clean(pairing.get("error"), 200),
+                         "request": {"id": asked["device_id"], "name": clean(asked.get("name")),
+                                     "code": clean(asked.get("code"), 12)} if asked else None}
+    result["tailscale"] = {"step": tailscale_step(ts), "error": clean(ts.get("error"), 200),
+                           "account": clean((ts.get("account") or {}).get("login_name"))}
+    if ts.get("state") == "running":
+        try:
+            clients = json.loads(rex("client", "ls", "--json")).get("clients") or []
+        except (Failed, ValueError):
+            clients = []
+        seen = {}
+        for c in clients:
+            who = c.get("principal") or {}
+            if who.get("transport") == "tailscale" and who.get("node"):
+                seen[who["node"]] = {"name": clean(who["node"]), "app": clean((c.get("info") or {}).get("name"))}
+        result["tailnet"] = list(seen.values())[:50]
+    return result
+
+
+# --- Pairing an iPhone or iPad ------------------------------------------------
+
+def qr_rows(text):
+    # ASCII output uses two characters for each square.
+    r = subprocess.run(["qrencode", "-t", "ASCII", "-m", "4", "-o", "-"], input=text, capture_output=True, text=True)
+    if r.returncode:
+        raise Failed("Could not draw the code")
+    return ["".join("1" if "#" in line[i:i + 2] else "0" for i in range(0, len(line), 2))
+            for line in r.stdout.splitlines()]
+
+
+def pair_start():
+    if not shutil.which("qrencode"):
+        raise Failed("The qrencode package is missing. Run setup again.")
+    link = api("server.pairing.open").get("link")
+    if not link:
+        raise Failed("Rex gave no pairing code")
+    return {"rows": qr_rows(link)}
+
+
+def device_call(method, device):
+    if not DEVICE_ID.fullmatch(device):
+        raise Failed("That is not a device")
+    api(method, device_id=device)
+    return {}
+
+
+# --- Tailscale, for Android -----------------------------------------------------
+
+def tailscale_on():
+    s = api("server.status").get("tailscale") or {}
+    if s.get("allow_tailnet_members"):
+        raise Failed("Rex lets in everyone on your tailnet, so this stopped.")
+    name = re.sub(r"[^a-z0-9-]+", "-", os.uname().nodename.lower()).strip("-")[:63] or "omarchy"
+    if s.get("state") in (None, "", "disabled"):
+        rex("--timeout", "40s", "server", "tailscale", "on", "--hostname", name)
+    if not DROPIN.exists():
+        # `tailscale on` lasts only until the server stops. This makes it permanent.
+        DROPIN.parent.mkdir(parents=True, exist_ok=True)
+        DROPIN.write_text(f"{DROPIN_MARK}\n# Written by the Omarchy plugin for Rex, which also removes it.\n[Service]\n"
+                          "ExecStart=\nExecStart=/usr/bin/rex server run --log-format text --tailscale"
+                          f" --tailscale-hostname {name}\n")
+        systemctl("daemon-reload")
+    return {}
+
+
+def tailscale_off():
+    """Turn it off now, and make sure a restart does not turn it on again."""
+    api("server.tailscale.disable")
+    if DROPIN.exists():
+        if not DROPIN.read_text().startswith(DROPIN_MARK):
+            raise Failed(f"Off for now, but {DROPIN} turns it on again after a restart. You made that file, so remove it yourself.")
+        DROPIN.unlink()
+        systemctl("daemon-reload")
+    return {}
+
+
+def open_page(url):
+    subprocess.Popen(["setsid", "xdg-open", url], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {}
+
+
+def tailscale_login():
+    url = (api("server.status").get("tailscale") or {}).get("auth_url")
+    if not url:
+        api("server.tailscale.login")
+        raise Failed("Asked Tailscale for a new link. Try again in a few seconds.")
+    if not url.startswith("https://"):
+        raise Failed("Rex gave an unexpected sign-in link")
+    return open_page(url)
+
+
+# --- The button menu ------------------------------------------------------------
+
+def sessions():
+    return json.loads(rex("ls", "--json")).get("sessions") or []
+
+
+def blocks(session):
+    """The terminals in a session, and the tab that each one is in."""
+    return {b["block_id"]: b.get("window_id") for b in json.loads(rex("block", "ls", "-s", session, "--json")).get("blocks") or []}
+
+
+def menu_record():
+    try:
+        return json.loads((STATE / "menu.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def menu_block():
+    """The terminal the menu runs in now, whichever version of the plugin started it."""
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            args = (proc / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(a.endswith(b"/bin/menu.py") for a in args[:2]):
+            env = agents.environment(proc.name)
+            if env.get("REX_BLOCK") and env.get("OMARCHY_REX_LOCK") == os.environ.get("OMARCHY_REX_LOCK"):
+                return env["REX_BLOCK"]
+    return ""
+
+
+def menu_command():
+    env = ["--env", f"OMARCHY_REX_LOCK={lock_path()}"] if os.environ.get("OMARCHY_REX_LOCK") else []
+    return ["--cwd", str(HOME), *env], ["--", str(PLUGIN / "bin/omarchy-menu")]
+
+
+def menu_tab(session, *options):
+    """Open the menu as the first tab of a session, and remember where it is."""
+    place, program = menu_command()
+    made = json.loads(rex("window", "new", "-s", session, MENU_TAB, *place, *options, "--json", *program))
+    rex("window", "move", "-s", session, made["window_id"], "--index", "1")
+    remember_menu(session, (made.get("block_ids") or [made.get("block_id")])[0])
+
+
+def remember_menu(session, block):
+    STATE.mkdir(parents=True, exist_ok=True)
+    (STATE / "menu.json").write_text(json.dumps({"session": session, "block": block}) + "\n")
+
+
+def menu_beside(name):
+    """Give the menu a new tab, because an agent is about to take over the one it is in.
+
+    A phone or tablet keeps showing the tab that was tapped, whatever becomes active on
+    the server. So the agent comes to that tab, and the menu moves.
+    """
+    block = os.environ.get("REX_BLOCK")
+    session = next((s for s in (x["session_id"] for x in sessions()) if block and block in blocks(s)), "")
+    if not session:
+        raise Failed("The menu is not running in Rex")
+    mine = blocks(session)[block]
+    menu_tab(session, "--focus=false")
+    rex("window", "rename", "-s", session, mine, name)
+    return {}
+
+
+def menu_ensure(restart=False):
+    """Start the menu unless it is running, and return its session.
+
+    The menu shares its session with whatever the person opens there, so this only ever
+    closes the menu's own terminal. After a restart, Rex brings that one back as a plain
+    shell, without the menu.
+    """
+    running, record = menu_running(), menu_record()
+    live = {s["session_id"]: s.get("label") for s in sessions()}
+    old = (menu_block() if running else "") or record.get("block", "")
+    home = next((s for s in live if old and old in blocks(s)), "")
+    if running and not restart and home:
+        return {"session": home}
+    session = home or (record.get("session") if record.get("session") in live else "") or \
+        next((s for s, label in live.items() if label in (MENU_SESSION, "omarchy")), "")
+    if home:
+        rex("block", "close", old, "-s", home)
+        for _ in range(40):  # The menu takes a moment to let go.
+            if not menu_running():
+                break
+            time.sleep(0.1)
+    if session:
+        menu_tab(session)
+        if live.get(session) == "omarchy":
+            rex("session", "rename", session, MENU_SESSION)
+    else:
+        place, program = menu_command()
+        session = rex("new", MENU_SESSION, "--window", MENU_TAB, *place, *program).strip()
+        remember_menu(session, next(iter(blocks(session))))
+    return {"session": session}
+
+
+def menu_edit():
+    if not MENU_CONFIG.exists():
+        MENU_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(PLUGIN / "share/menu.toml", MENU_CONFIG)
+    subprocess.Popen(["setsid", "omarchy-launch-editor", str(MENU_CONFIG)], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {}
+
+
+# --- Coding agents ----------------------------------------------------------------
+
+def launch(agent, command, folder):
+    """What the menu should run in its own tab. See menu_beside for why it is the same tab."""
+    folder = str(folder)
+    used = {f: at for f, at in used_folders().items() if f != folder}
+    STATE.mkdir(parents=True, exist_ok=True)
+    (STATE / "folders.json").write_text(json.dumps({folder: time.time(), **dict(list(used.items())[:30])}) + "\n")
+    known = agents.AGENTS[agent]
+    name = f"{known.get('tab', known['name'])} · {agents.project_name(folder)}"
+    if os.environ.get("REX_BLOCK"):
+        keep_tabs({**tab_records(), os.environ["REX_BLOCK"]: {"agent": agent, "folder": folder, "name": name}})
+    return {"run": command, "folder": folder, "name": name}
+
+
+def tab_records():
+    """Which agent the menu started in each tab, for after a restart."""
+    try:
+        records = json.loads((STATE / "tabs.json").read_text())
+        return {b: r for b, r in records.items() if r["agent"] in agents.AGENTS and r["folder"] and r["name"]}
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return {}
+
+
+def keep_tabs(records):
+    STATE.mkdir(parents=True, exist_ok=True)
+    fresh = STATE / "tabs.json.new"  # A shutdown in the middle of this must not lose the list.
+    fresh.write_text(json.dumps(records) + "\n")
+    fresh.replace(STATE / "tabs.json")
+
+
+SHELLS = {"bash", "zsh", "fish", "sh", "dash", "nu", "nushell", "ksh"}
+
+
+def agents_ensure():
+    """After Rex starts: start an agent again in each tab that Rex could not bring one back in.
+
+    Rex reopens the conversation of an agent that it has a rule for. That fails when
+    nothing was said yet, because then there is no conversation, and it leaves a shell in
+    the tab. An agent without a rule leaves one too. Those tabs get their agent again, in
+    the same folder. A tab where Rex did it has a conversation, so from then on Rex can
+    do it every time, and closing the agent there leaves a shell that should stay one.
+    """
+    def there():
+        return {b: s for s in (x["session_id"] for x in sessions()) for b in blocks(s)}
+    where, records = there(), tab_records()
+    waiting = [b for b in records if b in where]
+    done = [b for b in records if b not in where]
+    shell, other, started = {}, {}, 0
+    end = time.monotonic() + 40
+    while waiting and time.monotonic() < end:
+        time.sleep(0.5)
+        for block in list(waiting):
+            try:
+                front = (json.loads(rex("block", "call", "-b", block, "process")).get("foreground") or {}).get("name", "")
+            except (Failed, ValueError):
+                shell.pop(block, None), other.pop(block, None)
+                if block not in there():  # Closed in the meantime.
+                    waiting.remove(block)
+                    done.append(block)
+                continue
+            now = time.monotonic()
+            if front.lstrip("-") in SHELLS:
+                other.pop(block, None)
+                if now - shell.setdefault(block, now) >= 3:
+                    # The space keeps it out of the shell's history. The tab closes with the agent.
+                    rex("send", "-b", block, f" exec {shlex.quote(str(PLUGIN / 'bin/omarchy-menu'))} --agent-again")
+                    rex("send-key", "-b", block, "enter")
+                    started += 1
+                    waiting.remove(block)
+            elif front:
+                shell.pop(block, None)
+                if now - other.setdefault(block, now) >= 10:
+                    waiting.remove(block)
+                    done.append(block)
+    if done:  # Read again: the menu may have started another agent since.
+        keep_tabs({b: r for b, r in tab_records().items() if b not in done})
+    return {"started": started}
+
+
+def agent_again(handoff):
+    """The agent that was in this tab, for omarchy-menu to run. The same file as the menu writes."""
+    record = tab_records().get(os.environ.get("REX_BLOCK", ""))
+    if not record or not agents.installed(record["agent"]) or not os.path.isdir(record["folder"]):
+        raise Failed("The agent that was in this tab can't be started again")
+    Path(handoff).write_text("\0".join([record["folder"], agents.AGENTS[record["agent"]]["name"], *agents.AGENTS[record["agent"]]["start"]]) + "\0")
+    return {}
+
+
+def used_folders():
+    """When the menu last opened an agent in each folder, newest first."""
+    try:
+        return {str(f): float(at) for f, at in json.loads((STATE / "folders.json").read_text()).items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def project_list(*roots):
+    now = time.time()
+    return {"projects": [{**p, "minutes": None if p["used"] is None else int((now - p["used"]) / 60)}
+                         for p in agents.projects(roots or ["~/Work"], used_folders())]}
+
+
+def show_tab(session, block):
+    """Make the tab with this block the active one. Returns where it is, or "" if the app switched to it.
+
+    Rex keeps one active tab for each session, but an app that is already showing another
+    tab stays there. It switches only when asked, which needs Remote Control in the app's
+    settings. That is off by default, and Chompy doesn't have it.
+    """
+    windows = json.loads(rex("window", "ls", "-s", session, "--json")).get("windows") or []
+    tabs = blocks(session)
+    at = next((i for i, w in enumerate(windows) if w["window_id"] == tabs.get(block)), None)
+    rex("block", "focus", block, "-s", session)
+    if at is None:
+        return "another tab"
+    for client in json.loads(rex("client", "ls", "-s", session, "--json")).get("clients") or []:
+        if (client.get("info") or {}).get("kind") == "app":
+            if run(*rex_command("--timeout", "3s", "-C", client["client_id"], "do", "session.select",
+                                f"session_id={session}", f"window_id={windows[at]['window_id']}"), timeout=5).returncode == 0:
+                return ""
+    label = next((clean(x["label"]) for x in sessions() if x["session_id"] == session and x.get("label")), "")
+    return f"tab {at + 1}" + (f" of {label}" if label and session != menu_record().get("session") else "")
+
+
+def agent_start(agent="default", folder=""):
+    if agent == "default":
+        agent = agents.default()
+        if not agent:
+            raise Failed("Omarchy has no default agent yet")
+    if agent not in agents.AGENTS:
+        raise Failed("That agent is not known")
+    if not agents.installed(agent):
+        raise Failed(f"{agents.AGENTS[agent]['name']} is not installed")
+    if not folder:
+        work = HOME / "Work"  # Where Omarchy starts agents too: they don't remember trust for ~.
+        folder = work if work.is_dir() else HOME
+    folder = Path(folder).expanduser()
+    if not folder.is_absolute() or not folder.is_dir():
+        raise Failed(f"There is no folder {clean(folder, 200)}")
+    return launch(agent, agents.AGENTS[agent]["start"], os.path.normpath(folder))
+
+
+def conversation_list():
+    now = time.time()
+    return {"conversations": [{"agent": c["agent"], "name": agents.AGENTS[c["agent"]]["name"], "id": c["id"],
+                               "title": c["title"], "folder": agents.project_name(c["dir"]), "minutes": int((now - c["when"]) / 60)}
+                              for c in agents.conversations()]}
+
+
+def agent_resume(agent, conversation, anyway=""):
+    """Go to the tab that has the conversation open, or open it in a new one."""
+    found = [c for c in agents.conversations(50) if (c["agent"], c["id"]) == (agent, conversation)]
+    if not found:
+        raise Failed("That conversation is not there any more")
+    where = {b: s for s in (x["session_id"] for x in sessions()) for b in blocks(s)}
+    holders = agents.holders(agent, conversation)
+    for pid in holders:
+        block = agents.environment(pid).get("REX_BLOCK")
+        if block in where:
+            return {"open": show_tab(where[block], block)}
+    if holders and anyway != "--anyway":
+        return {"elsewhere": True}
+    return launch(agent, agents.resume_command(agent, conversation), found[0]["dir"])
+
+
+# --- Setup ----------------------------------------------------------------------
+
+def say(text=""):
+    print(text, flush=True)
+
+
+def step(what, *cmd):
+    say(f"\n→ {what}")
+    if subprocess.run(cmd).returncode:
+        raise Failed(f"This step failed: {what}")
+
+
+PROJECTS_LINE = re.compile(r"^projects *=.*$", re.M)
+
+
+def project_folders():
+    """The answer given in an earlier setup, or None."""
+    try:
+        return tomllib.loads(MENU_CONFIG.read_text()).get("projects")
+    except (OSError, ValueError):
+        return None
+
+
+def ask_project_folders():
+    while True:
+        asked = subprocess.run(["gum", "input", "--header", "Where do you keep your projects? Separate several folders with commas.",
+                                "--value", "~/Work"], stdout=subprocess.PIPE, text=True)
+        if asked.returncode:
+            raise KeyboardInterrupt
+        folders = list(dict.fromkeys(f.strip().rstrip("/") or "/" for f in asked.stdout.split(",") if f.strip())) or ["~/Work"]
+        for folder in folders:
+            path = Path(folder).expanduser()
+            if not path.is_absolute():
+                say(f"Start {folder} with ~/ or /, so it is clear where it is.")
+                break
+            if not path.is_dir():
+                if path.exists() or subprocess.run(["gum", "confirm", f"There is no folder {folder}. Create it?"]).returncode:
+                    break
+                path.mkdir(parents=True)
+        else:
+            return folders
+
+
+def update_menu_config(folders):
+    """Give a menu nobody changed the new default buttons, and leave any other alone.
+
+    The project folders are the one line that setup itself writes, so they don't count
+    as a change, and they stay as they are.
+    """
+    # What the menu was last made from. Before version 0.5.1 there is no copy of it, but
+    # then the installed plugin is still the old version at this point.
+    known = STATE / "menu-default.toml"
+    shipped = known if known.exists() else INSTALLED / "share/menu.toml"
+    new = (PLUGIN / "share/menu.toml").read_text()
+    line = "projects = " + json.dumps(folders, ensure_ascii=False)
+    buttons = lambda path: PROJECTS_LINE.sub("", path.read_text())  # noqa: E731
+    if not MENU_CONFIG.exists() or (shipped.exists() and buttons(MENU_CONFIG) == buttons(shipped)):
+        MENU_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        MENU_CONFIG.write_text(PROJECTS_LINE.sub(lambda _: line, new))
+        STATE.mkdir(parents=True, exist_ok=True)
+        known.write_text(new)
+        return
+    text = MENU_CONFIG.read_text()
+    if project_folders() is None:  # It has to come before the first button.
+        MENU_CONFIG.write_text(re.sub(r"^(?=\[)", lambda _: line + "\n\n", text, count=1, flags=re.M))
+    if "resume = true" not in text:
+        say(f"\n→ You changed your button menu, so it was left alone. To start and resume agents from it, add this to {MENU_CONFIG}:\n")
+        say('  [[button]]\n  label = "Start {agent}"\n  agent = "each"\n\n  [[button]]\n  label = "Resume"\n  resume = true')
+
+
+def install_plugin():
+    """Copy this folder into Omarchy's plugins, unless it already runs from there."""
+    if PLUGIN == INSTALLED.resolve():
+        return
+    if INSTALLED.is_symlink() or (INSTALLED / ".git").exists():
+        raise Failed(f"{INSTALLED} is not a copy made by setup, so it was left alone.")
+    say("\n→ Copying the plugin into Omarchy")
+    fresh, old = (INSTALLED.with_name(f".{PLUGIN_ID}.{x}") for x in ("new", "old"))
+    for leftover in (fresh, old):
+        shutil.rmtree(leftover, ignore_errors=True)
+    INSTALLED.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(PLUGIN, fresh, ignore=shutil.ignore_patterns("__pycache__", ".git", "tests"))
+    if INSTALLED.exists():
+        INSTALLED.rename(old)
+    fresh.rename(INSTALLED)
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def setup():
+    if not shutil.which("rex"):
+        say("Rex is not installed yet. Its makers explain how to install it here:\n")
+        say(f"  {INSTALL_PAGE}\n")
+        say("Then start this setup again.\n")
+        if subprocess.run(["gum", "confirm", "Open that page?"]).returncode == 0:
+            open_page(INSTALL_PAGE)
+        return
+    say("This sets up Rex, so you can use this computer from a phone or tablet. It will:\n")
+    say("  • start Rex when this computer starts, even before you log in")
+    connect = [a for a in agents.REX_SETUP if agents.installed(a)]
+    if connect:
+        names = ", ".join(agents.AGENTS[a]["name"] for a in connect)
+        say(f"  • tell your coding agents about Rex, by adding a skill, and a hook where Rex has one: {names}")
+    if shutil.which("omp"):
+        say("  • add a rule to Rex's config file, so it reopens Oh My Pi conversations after a restart")
+    say("  • start the button menu, or start it again if it is open, and put the dinosaur in your bar\n")
+    say("A paired device can use your terminal, so it can do anything you can.")
+    say("While an iPhone or iPad is paired, Rex may ask your router to open a port for it.\n")
+    if subprocess.run(["gum", "confirm", "Continue?"]).returncode:
+        say("Nothing was changed.")
+        return
+    folders = project_folders() or ask_project_folders()
+    if not shutil.which("qrencode"):
+        step("Installing qrencode, which draws the pairing code", "omarchy", "pkg", "add", "qrencode")
+    step("Starting Rex with the computer", "rex", "server", "install")
+    # `server install` only enables the socket, and then Rex waits for a local
+    # command before it starts. A phone could not connect after a restart.
+    step("Letting devices connect right after a restart", "systemctl", "--user", "enable", "--now", "rex.service")
+    if connect:
+        step(f"Connecting {names}", "rex", "skill", "setup", *[x for a in connect for x in ("--agent", a)])
+    if shutil.which("omp"):
+        say("\n→ Letting Rex reopen Oh My Pi conversations after a restart")
+        add_rules()
+    update_menu_config(folders)
+    install_plugin()
+
+    helper = INSTALLED / "bin/omarchy-rex"
+    UNITS.mkdir(parents=True, exist_ok=True)
+    (UNITS / MENU_UNIT).write_text(menu_unit(helper))
+    systemctl("daemon-reload")
+    step("Bringing the button menu back after a restart", "systemctl", "--user", "enable", MENU_UNIT)
+    say("\n→ Starting the button menu")
+    started = subprocess.run([str(helper), "menu-ensure", "--restart"], capture_output=True, text=True)
+    if started.returncode:
+        raise Failed(json.loads(started.stdout or '{"error": "The menu did not start."}')["error"])
+    for leftover in ("menu-session", "agents.json", "agents.lock", "restored"):  # From version 0.2.
+        (STATE / leftover).unlink(missing_ok=True)
+    run("omarchy-shell", "shell", "rescanPlugins")
+    step("Putting Rex in your bar", "omarchy", "plugin", "enable", PLUGIN_ID)
+    say("\nDone. Click the dinosaur in the bar to pair a phone or tablet.")
+    if repo_dropped():
+        say(f"\nRex no longer gets updates, because an Omarchy update removed its package source. To fix that, install Rex again: {INSTALL_PAGE}")
+
+
+def config_update():
+    """After `omarchy plugin update`: the new default buttons, for a menu nobody changed."""
+    if MENU_CONFIG.exists():
+        update_menu_config(project_folders() or ["~/Work"])
+    unit = UNITS / MENU_UNIT
+    if unit.exists():  # Setup was run, so what it wrote may need the new version too.
+        if unit.read_text() != menu_unit(INSTALLED / "bin/omarchy-rex"):
+            unit.write_text(menu_unit(INSTALLED / "bin/omarchy-rex"))
+            systemctl("daemon-reload")
+        add_rules(only_renew=True)  # Only setup asks, so only setup adds it.
+    return {}
+
+
+def uninstall():
+    """Undo what setup did. Rex and its devices stay unless the person says otherwise."""
+    say("This removes the plugin: the bar icon, the button menu, and its settings.\n")
+    say("Rex itself is separate. While it runs, every device you paired can still use this computer.\n")
+    if subprocess.run(["gum", "confirm", "Remove the plugin?"]).returncode:
+        say("Nothing was changed.")
+        return
+    everything = shutil.which("rex") and subprocess.run(
+        ["gum", "confirm", "--default=false", "--affirmative", "Cut off", "--negative", "Keep",
+         "Also cut off every device and stop Rex? This closes all Rex sessions, and what runs in them."]).returncode == 0
+    systemctl("disable", MENU_UNIT)
+    (UNITS / MENU_UNIT).unlink(missing_ok=True)
+    systemctl("daemon-reload")
+    problems = []
+
+    def attempt(what, action):
+        try:
+            action()
+        except (Failed, ValueError, OSError) as e:
+            problems.append(f"{what}: {e}")
+    if shutil.which("rex"):
+        attempt("Closing the button menu", close_menu)
+        attempt("Removing the rule for Oh My Pi", remove_rules)
+    if everything:
+        attempt("Turning Tailscale off", tailscale_off)
+        for device in status()["devices"]:
+            attempt(f"Removing {device['name'] or 'a device'}", lambda d=device: device_call("server.pairing.remove", d["id"]))
+        attempt("Removing the agents' Rex skill", lambda: rex("skill", "remove"))
+        attempt("Stopping Rex", lambda: rex("server", "uninstall"))
+    known = STATE / "menu-default.toml"
+    if MENU_CONFIG.exists():
+        if known.exists() and PROJECTS_LINE.sub("", MENU_CONFIG.read_text()) == PROJECTS_LINE.sub("", known.read_text()):
+            shutil.rmtree(MENU_CONFIG.parent)
+        else:
+            say(f"\nYou changed your button menu, so it was kept: {MENU_CONFIG}")
+    shutil.rmtree(STATE, ignore_errors=True)
+    if INSTALLED.exists() or INSTALLED.is_symlink():
+        if subprocess.run(["omarchy", "plugin", "remove", PLUGIN_ID, "--yes"]).returncode:
+            problems.append(f"Omarchy did not remove the plugin. Run: omarchy plugin remove {PLUGIN_ID}")
+    for problem in problems:
+        say(f"\nThis did not work. {problem}")
+    if everything:
+        say("\nThe rex package is still installed. To remove that too: omarchy pkg remove rex")
+        say("Your account still starts its services before you log in. If nothing else needs that: loginctl disable-linger")
+    else:
+        say("\nRex still runs, and your paired devices can still connect. `rex server uninstall` stops it.")
+    if problems:
+        sys.exit(1)
+
+
+def close_menu():
+    block = menu_block() or menu_record().get("block")
+    for session in [s["session_id"] for s in sessions()]:
+        if block and block in blocks(session):
+            rex("block", "close", block, "-s", session)
+
+
+# --- Rex's own rules for what it reopens ---------------------------------------------
+
+RULES_START, RULES_END = "-- Written by the Omarchy plugin for Rex: start", "-- Written by the Omarchy plugin for Rex: end"
+RULES = re.compile(r"\n*" + re.escape(RULES_START) + r".*?" + re.escape(RULES_END) + r"\n?", re.S)
+
+
+def rex_config():
+    """Rex's config file, and what Rex makes of it."""
+    try:
+        return json.loads(run(*rex_command("config", "check", "--json")).stdout)
+    except ValueError:
+        raise Failed("Rex did not say where its config file is")
+
+
+def write_rules(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    run(*rex_command("config", "reload"))
+
+
+def add_rules(only_renew=False):
+    """Tell Rex that it may reopen OMP conversations. It ships rules for other agents, but not for this one."""
+    config = rex_config()
+    path = Path(config["path"])
+    old = path.read_text() if path.exists() else ""
+    program = shutil.which("omp")
+    if RULES_START not in old and any(r["name"] == "omp" for r in config.get("resume_rules") or []):
+        return  # Rex or the person has one already.
+    if not program or (only_renew and RULES_START not in old):
+        return
+    text = RULES.sub("\n", old).strip("\n")
+    new = (text + "\n\n" if text else "") + agents.omp_rule(program, RULES_START, RULES_END)
+    if new == old:
+        return
+    broken = lambda c: [d for d in c.get("diagnostics") or [] if d.get("severity") == "error"]  # noqa: E731
+    before = broken(config)
+    write_rules(path, new)
+    after = rex_config()
+    if len(broken(after)) > len(before) or not any(r["name"] == "omp" for r in after.get("resume_rules") or []):
+        path.write_text(old) if old else path.unlink()
+        run(*rex_command("config", "reload"))
+        say(f"Rex did not accept the rule for Oh My Pi, so {path} is as it was. Its conversations will not reopen after a restart.")
+
+
+def remove_rules():
+    path = Path(rex_config()["path"])
+    if path.exists() and RULES_START in (old := path.read_text()):
+        text = RULES.sub("\n", old).strip("\n")
+        write_rules(path, text + "\n") if text else path.unlink()
+        run(*rex_command("config", "reload"))
+
+
+def menu_unit(helper):
+    return f"""# Written by the Omarchy plugin for Rex.
+# Rex restores its sessions after a restart, but not every program in them. This puts
+# the button menu back each time the Rex server starts, and the agents Rex could not.
+[Unit]
+Description=Omarchy button menu in Rex
+After=rex.service
+
+[Service]
+Type=oneshot
+ExecStart="{helper}" menu-ensure
+ExecStart="{helper}" agents-ensure
+
+[Install]
+WantedBy=rex.service
+"""
+
+
+COMMANDS = {
+    "status": status,
+    "pair-start": pair_start,
+    "pair-confirm": lambda device: device_call("server.pairing.confirm", device),
+    "pair-reject": lambda device: device_call("server.pairing.reject", device),
+    "pair-close": lambda: api("server.pairing.close") and {},
+    "device-remove": lambda device: device_call("server.pairing.remove", device),
+    "tailscale-on": tailscale_on,
+    "tailscale-off": tailscale_off,
+    "tailscale-login": tailscale_login,
+    "tailscale-dns": lambda: open_page(DNS_PAGE),
+    "tailscale-machines": lambda: open_page(MACHINES_PAGE),
+    "menu-ensure": lambda *a: menu_ensure("--restart" in a),
+    "menu-beside": menu_beside,
+    "agents-ensure": agents_ensure,
+    "agent-again": agent_again,
+    "menu-edit": menu_edit,
+    "config-update": config_update,
+    "agent-list": lambda: {"agents": agents.found()},
+    "agent-start": agent_start,
+    "project-list": project_list,
+    "conversation-list": conversation_list,
+    "agent-resume": agent_resume,
+}
+
+
+def main():
+    name, *args = sys.argv[1:] or ["help"]
+    if name in ("setup", "uninstall"):
+        try:
+            {"setup": setup, "uninstall": uninstall}[name]()
+        except Failed as e:
+            sys.exit(f"\n{e}")
+        except KeyboardInterrupt:
+            sys.exit(130)
+        return
+    if name not in COMMANDS:
+        sys.exit("Usage: omarchy-rex setup | uninstall | " + " | ".join(COMMANDS))
+    try:
+        print(json.dumps(COMMANDS[name](*args)))
+    except (Failed, ValueError, OSError) as e:
+        print(json.dumps({"error": str(e)}))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

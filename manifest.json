@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.spawulski.rex-remote",
+  "name": "Rex Remote",
+  "version": "0.6.0",
+  "author": "spawulski",
+  "license": "MIT",
+  "description": "Set up Rex, pair a phone or tablet, and control Omarchy from it",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Rex Remote",
+    "description": "Pair and remove phones and tablets that can use this machine through Rex",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

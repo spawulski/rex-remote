@@ -1,0 +1,106 @@
+# The button menu you see in the Rex session called "Omarchy".
+#
+# Save this file and the menu changes on your phone or tablet right away.
+# If there is a mistake in it, the menu says so and keeps the last version
+# that worked.
+#
+# Each [[button]] needs a label and one of these:
+#
+#   run    = ["program", "argument"]      Run a command.
+#   buttons = [ {label=..., run=...} ]    Open a page of more buttons.
+#   list   = [...]  with  pick = [...]    Open a page with one button for each
+#                                         line `list` prints. "{}" in `pick`
+#                                         becomes the line you tapped. `current`
+#                                         prints the one to highlight.
+#   state  = [...]  with  on, off = [...] A switch. `state` prints on, true or
+#                                         yes, or JSON with "enabled": true.
+#   agent  = "each"                       One start button for each installed agent.
+#                                         Or name one, such as "omp", or use
+#                                         "default" for your Omarchy default.
+#                                         "{agent}" in the label becomes its name.
+#   agents = true                         Open a page with every installed agent.
+#                                         A start button asks which project to
+#                                         start in. To skip that question, add
+#                                         folder = "~/Work/name" to the button.
+#   resume = true                         Open a page with your recent Claude Code
+#                                         and OMP conversations.
+#
+# An agent takes over the tab you tapped, and this menu moves to a new first tab.
+# Agents ask before they change anything if they can. The menu warns you before it
+# starts one that can't.
+#
+# Any button can also have:
+#
+#   confirm = "text"                      Ask first, and show this text.
+#   color   = "blue"                      blue, green, red, yellow, magenta, cyan
+#   done    = "text"                      What to show when it worked.
+#   detail  = "text"                      A second line under the label.
+#   group   = "text"                      A heading. Neighbors with the same one go together.
+#   icon    = "star"                      robot, history, palette, coffee, lock, bell,
+#                                         folder, power, volume, music, camera, home,
+#                                         star, rocket, code, terminal, web, moon, sun,
+#                                         play, refresh, check, warning, or paste one
+#                                         character from a Nerd Font.
+#
+# Commands run as you, without a shell, so "~" and "|" don't work in them. For
+# those, use ["bash", "-c", "..."]. Anyone holding a paired device can tap these.
+
+title = "Omarchy"
+
+# Show the buttons as pictures. An app that can't show pictures shows text buttons
+# instead. If you see neither, or something odd, change this to false.
+pictures = true
+
+# Where your projects are, as you answered in setup. A start button lists the projects you used last, then the
+# other folders in these places. You can add more, such as ["~/Work", "~/Code"].
+projects = ["~/Work"]
+
+[[button]]
+label = "{agent}"
+agent = "each"
+group = "Agents"
+
+[[button]]
+label = "Resume"
+resume = true
+detail = "Recent conversations"
+color = "magenta"
+group = "Agents"
+
+[[button]]
+label = "Theme"
+list = ["omarchy", "theme", "list"]
+current = ["omarchy", "theme", "current"]
+pick = ["omarchy", "theme", "set", "{}"]
+icon = "palette"
+color = "yellow"
+group = "Workstation"
+
+[[button]]
+label = "Stay awake"
+state = ["omarchy", "toggle", "idle", "status"]
+on = ["omarchy", "toggle", "idle", "stay-awake"]
+off = ["omarchy", "toggle", "idle", "allow-idle"]
+detail = "Keep the screen from locking"
+icon = "coffee"
+color = "green"
+group = "Workstation"
+
+[[button]]
+label = "Lock screen"
+run = ["omarchy", "system", "lock"]
+confirm = "You can only unlock it at the workstation."
+done = "Locked"
+detail = "Unlock at the workstation"
+icon = "lock"
+color = "red"
+group = "Workstation"
+
+[[button]]
+label = "Say hello"
+run = ["notify-send", "Rex", "Hello from your phone or tablet"]
+done = "Look at the workstation"
+detail = "Show a test notification"
+icon = "bell"
+color = "cyan"
+group = "Workstation"

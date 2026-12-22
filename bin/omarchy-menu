@@ -1,0 +1,35 @@
+#!/bin/bash
+# Rex names a tab, and picks its icon, by the program in front. Started this way, that
+# is not Python, so the menu doesn't look like a Python program.
+if [[ -z ${OMARCHY_MENU_NAMED:-} ]]; then
+  OMARCHY_MENU_NAMED=1 exec -a omarchy-menu bash "$(realpath "$0")" "$@"
+fi
+unset OMARCHY_MENU_NAMED
+
+handoff=$(mktemp)
+trap 'rm -f "$handoff"' EXIT
+if [[ ${1:-} == --agent-again ]]; then # After a restart: the agent that was in this tab.
+  "$(dirname "$0")/omarchy-rex" agent-again "$handoff" >/dev/null
+  clear
+else
+  OMARCHY_MENU_HANDOFF=$handoff "$(dirname "$0")/menu.py" "$@"
+fi
+if (($? == 75)); then # The plugin was updated: start the new version.
+  rm -f "$handoff"
+  "$(dirname "$0")/omarchy-rex" config-update >/dev/null
+  exec bash "$0" "$@"
+fi
+
+# The menu ends with nothing, or with a folder, a name and a command: the agent that
+# takes over this tab, so that it appears on the screen that was tapped.
+mapfile -d '' -t next <"$handoff"
+((${#next[@]} > 2)) || exit 0
+rm -f "$handoff"
+cd "${next[0]}" || exit 1
+SECONDS=0
+set -m # The agent gets a job of its own, so Rex sees it in front and shows its icon.
+"${next[@]:2}"
+while [[ -n $(jobs -s) ]]; do fg >/dev/null; done # Ctrl+Z has no shell to go back to here.
+if ((SECONDS < 3)); then
+  read -rp $'\n'"${next[1]} stopped right away. Press Enter to close this tab. "
+fi
