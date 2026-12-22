@@ -1,8 +1,10 @@
 # Rex Remote
 
-Use your Omarchy computer from a phone or tablet, through [Rex](https://www.superlogical.com/rex).
+**Your coding agents and your Omarchy desktop, from your phone or tablet.**
 
-![The button menu on a tablet and a phone](preview.png)
+Rex Remote is an Omarchy plugin for [Rex](https://www.superlogical.com/rex).
+
+![Rex Remote](preview.png)
 
 - **Setup in one step.** Starts Rex with the computer, and connects your coding agents.
 - **Pair from the bar.** iPhone and iPad with the Rex app, Android with Chompy over Tailscale. Remove a lost device in the same place.

@@ -5,7 +5,7 @@
   "version": "0.6.0",
   "author": "spawulski",
   "license": "MIT",
-  "description": "Set up Rex, pair a phone or tablet, and control Omarchy from it",
+  "description": "Your coding agents and your Omarchy desktop, from your phone or tablet",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },
   "barWidget": {
