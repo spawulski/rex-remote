@@ -1,8 +1,8 @@
 # Rex Remote
 
-**Your coding agents and your Omarchy desktop, from your phone or tablet.**
+**Leave your desk. Keep shipping.**
 
-Rex Remote is an Omarchy plugin for [Rex](https://www.superlogical.com/rex).
+Your coding agents and your Omarchy desktop, from your phone or tablet. Rex Remote is an Omarchy plugin for [Rex](https://www.superlogical.com/rex).
 
 ![Rex Remote](preview.png)
 
