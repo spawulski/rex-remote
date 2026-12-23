@@ -2,11 +2,12 @@
 """Set up Rex on Omarchy, pair devices with it, and run the button menu.
 
 The bar widget calls this for everything it does. Pairing links and sign-in links
-are secrets: they go straight to the QR code or the browser, and are never
-printed, logged or saved.
+are secrets: they are never printed, logged or passed as arguments. The sign-in link
+is in a file only this account can read, for the seconds that the browser needs.
 """
-import fcntl, json, os, re, shlex, shutil, subprocess, sys, time, tomllib
+import fcntl, html, json, os, re, shlex, shutil, subprocess, sys, tempfile, time, tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True  # Writing in the plugin's folder would reload the bar.
 import agents
@@ -20,6 +21,8 @@ PLUGIN = Path(__file__).resolve().parent.parent
 PLUGIN_ID = json.loads((PLUGIN / "manifest.json").read_text())["id"]
 INSTALLED = CONFIG / "omarchy/plugins" / PLUGIN_ID
 MENU_CONFIG = CONFIG / "omarchy-rex/menu.toml"
+OLD_STATE_FILES = ("menu-session", "agents.json", "agents.lock", "restored")  # From version 0.2.
+STATE_FILES = ("menu.json", "folders.json", "tabs.json", "tabs.json.new", "menu-default.toml", *OLD_STATE_FILES)
 # Rex has no way to choose an icon, so the name carries one.
 MENU_SESSION = "🎛️ Omarchy"
 MENU_TAB = "Omarchy menu"
@@ -68,6 +71,12 @@ def api(method, **params):
 
 def systemctl(*args):
     return run("systemctl", "--user", *args)
+
+
+def reload_units(otherwise):
+    """Make systemd read the unit files again. `otherwise` says what goes wrong if it doesn't."""
+    if systemctl("daemon-reload").returncode:
+        raise Failed(f"systemd did not reload, so {otherwise}. Run this in a terminal: systemctl --user daemon-reload")
 
 
 # --- Status -----------------------------------------------------------------
@@ -197,7 +206,7 @@ def tailscale_on():
         DROPIN.write_text(f"{DROPIN_MARK}\n# Written by the Omarchy plugin for Rex, which also removes it.\n[Service]\n"
                           "ExecStart=\nExecStart=/usr/bin/rex server run --log-format text --tailscale"
                           f" --tailscale-hostname {name}\n")
-        systemctl("daemon-reload")
+    reload_units("your Android devices may not be able to connect after Rex restarts")
     return {}
 
 
@@ -208,7 +217,12 @@ def tailscale_off():
         if not DROPIN.read_text().startswith(DROPIN_MARK):
             raise Failed(f"Off for now, but {DROPIN} turns it on again after a restart. You made that file, so remove it yourself.")
         DROPIN.unlink()
-        systemctl("daemon-reload")
+    # Also without a file to remove: an earlier attempt may have stopped here.
+    reload_units("Tailscale is off for now, but may come back when Rex restarts")
+    loaded = systemctl("show", "rex.service", "--property=ExecStart")
+    if loaded.returncode or re.search(r"\s--tailscale(\s|=(?!false))", loaded.stdout):
+        raise Failed("Tailscale is off for now, but may come back when Rex restarts. "
+                     "Look for --tailscale in: systemctl --user cat rex.service")
     return {}
 
 
@@ -218,14 +232,41 @@ def open_page(url):
     return {}
 
 
+def open_secret_page(url):
+    """Open a link that nobody else may see.
+
+    Other accounts on this computer can read the arguments of every program. So the
+    browser gets the name of a file that only this account can read, and that file
+    sends it on to the link.
+    """
+    fd, page = tempfile.mkstemp(prefix="omarchy-rex-", suffix=".html", dir=RUNTIME)  # Mode 600.
+    link = html.escape(url, quote=True)
+    with os.fdopen(fd, "w") as f:
+        f.write('<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
+                f'<meta http-equiv="refresh" content="0;url={link}"><title>Tailscale</title><a href="{link}">Sign in to Tailscale</a>\n')
+    # The browser needs a moment to read it. After that it goes.
+    subprocess.Popen(["setsid", "sh", "-c", 'omarchy-launch-browser "$1"; sleep 30; rm -f "$2"', "sh", Path(page).as_uri(), page],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {}
+
+
+def is_sign_in_link(url):
+    """Only Tailscale's own sign-in page. The plugin never uses another control server."""
+    try:
+        parts = urlsplit(url)
+        return (parts.scheme, parts.netloc) == ("https", "login.tailscale.com") and url.isprintable() and " " not in url
+    except ValueError:
+        return False
+
+
 def tailscale_login():
     url = (api("server.status").get("tailscale") or {}).get("auth_url")
     if not url:
         api("server.tailscale.login")
         raise Failed("Asked Tailscale for a new link. Try again in a few seconds.")
-    if not url.startswith("https://"):
-        raise Failed("Rex gave an unexpected sign-in link")
-    return open_page(url)
+    if not is_sign_in_link(url):
+        raise Failed("The sign-in link does not go to login.tailscale.com, so it was not opened")
+    return open_secret_page(url)
 
 
 # --- The button menu ------------------------------------------------------------
@@ -629,13 +670,13 @@ def setup():
     helper = INSTALLED / "bin/omarchy-rex"
     UNITS.mkdir(parents=True, exist_ok=True)
     (UNITS / MENU_UNIT).write_text(menu_unit(helper))
-    systemctl("daemon-reload")
+    reload_units("the button menu would not come back after a restart")
     step("Bringing the button menu back after a restart", "systemctl", "--user", "enable", MENU_UNIT)
     say("\n→ Starting the button menu")
     started = subprocess.run([str(helper), "menu-ensure", "--restart"], capture_output=True, text=True)
     if started.returncode:
         raise Failed(json.loads(started.stdout or '{"error": "The menu did not start."}')["error"])
-    for leftover in ("menu-session", "agents.json", "agents.lock", "restored"):  # From version 0.2.
+    for leftover in OLD_STATE_FILES:
         (STATE / leftover).unlink(missing_ok=True)
     run("omarchy-shell", "shell", "rescanPlugins")
     step("Putting Rex in your bar", "omarchy", "plugin", "enable", PLUGIN_ID)
@@ -652,8 +693,8 @@ def config_update():
     if unit.exists():  # Setup was run, so what it wrote may need the new version too.
         if unit.read_text() != menu_unit(INSTALLED / "bin/omarchy-rex"):
             unit.write_text(menu_unit(INSTALLED / "bin/omarchy-rex"))
-            systemctl("daemon-reload")
         add_rules(only_renew=True)  # Only setup asks, so only setup adds it.
+        reload_units("the button menu may not come back after a restart")
     return {}
 
 
@@ -667,9 +708,6 @@ def uninstall():
     everything = shutil.which("rex") and subprocess.run(
         ["gum", "confirm", "--default=false", "--affirmative", "Cut off", "--negative", "Keep",
          "Also cut off every device and stop Rex? This closes all Rex sessions, and what runs in them."]).returncode == 0
-    systemctl("disable", MENU_UNIT)
-    (UNITS / MENU_UNIT).unlink(missing_ok=True)
-    systemctl("daemon-reload")
     problems = []
 
     def attempt(what, action):
@@ -677,6 +715,11 @@ def uninstall():
             action()
         except (Failed, ValueError, OSError) as e:
             problems.append(f"{what}: {e}")
+    systemctl("disable", MENU_UNIT)
+    # What `disable` does, in case it did not work.
+    for path in (UNITS / "rex.service.wants" / MENU_UNIT, UNITS / MENU_UNIT):
+        attempt("Removing the menu's service", lambda p=path: p.unlink(missing_ok=True))
+    attempt("Removing the menu's service", lambda: reload_units("it still knows the service of the menu"))
     if shutil.which("rex"):
         attempt("Closing the button menu", close_menu)
         attempt("Removing the rule for Oh My Pi", remove_rules)
@@ -689,10 +732,10 @@ def uninstall():
     known = STATE / "menu-default.toml"
     if MENU_CONFIG.exists():
         if known.exists() and PROJECTS_LINE.sub("", MENU_CONFIG.read_text()) == PROJECTS_LINE.sub("", known.read_text()):
-            shutil.rmtree(MENU_CONFIG.parent)
+            attempt("Removing the button menu's settings", lambda: remove_files(MENU_CONFIG.parent, MENU_CONFIG.name))
         else:
             say(f"\nYou changed your button menu, so it was kept: {MENU_CONFIG}")
-    shutil.rmtree(STATE, ignore_errors=True)
+    attempt("Removing what the plugin remembered", lambda: remove_files(STATE, *STATE_FILES))
     if INSTALLED.exists() or INSTALLED.is_symlink():
         if subprocess.run(["omarchy", "plugin", "remove", PLUGIN_ID, "--yes"]).returncode:
             problems.append(f"Omarchy did not remove the plugin. Run: omarchy plugin remove {PLUGIN_ID}")
@@ -705,6 +748,14 @@ def uninstall():
         say("\nRex still runs, and your paired devices can still connect. `rex server uninstall` stops it.")
     if problems:
         sys.exit(1)
+
+
+def remove_files(folder, *names):
+    """Remove the plugin's own files, and the folder if nothing else is in it."""
+    for name in names:
+        (folder / name).unlink(missing_ok=True)
+    if folder.is_dir() and not folder.is_symlink() and not any(folder.iterdir()):
+        folder.rmdir()
 
 
 def close_menu():
@@ -723,8 +774,10 @@ RULES = re.compile(r"\n*" + re.escape(RULES_START) + r".*?" + re.escape(RULES_EN
 def rex_config():
     """Rex's config file, and what Rex makes of it."""
     try:
-        return json.loads(run(*rex_command("config", "check", "--json")).stdout)
-    except ValueError:
+        config = json.loads(run(*rex_command("config", "check", "--json")).stdout)
+        Path(config["path"])
+        return config
+    except (ValueError, KeyError, TypeError):
         raise Failed("Rex did not say where its config file is")
 
 

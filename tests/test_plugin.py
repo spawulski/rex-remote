@@ -23,8 +23,19 @@ if "server.pairing.open" in a:
     print(json.dumps({"link": "rex://pair?a=SECRET", "pairing": {"state": "on"}}))
 elif "server.status" in a or "ls" in a:
     print(open(home + ("/clients" if "ls" in a else "/status")).read())
+elif "config" in a:
+    print(json.dumps({"path": home + "/init.lua"}))
 else:
     print("{}")
+"""
+
+
+FAKE_SYSTEMCTL = """#!/bin/sh
+case "$2" in
+  is-enabled) echo enabled ;;
+  daemon-reload) [ ! -e "$FAKE_HOME/no-reload" ] ;;
+  show) echo "ExecStart={ argv[]=/usr/bin/rex server run $(cat "$FAKE_HOME/loaded" 2>/dev/null) ; }" ;;
+esac
 """
 
 
@@ -32,15 +43,19 @@ class Helper(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.dir)
-        for name, text in (("rex", FAKE), ("systemctl", "#!/bin/sh\necho enabled\n"),
-                           ("setsid", '#!/bin/sh\necho "$@" >> "$FAKE_HOME/opened"\n')):
+        for name, text in (("rex", FAKE), ("systemctl", FAKE_SYSTEMCTL),
+                           ("omarchy-launch-browser", '#!/bin/sh\necho "$@" >> "$FAKE_HOME/opened"\ncat "${1#file://}" > "$FAKE_HOME/page"; stat -c %a "${1#file://}" > "$FAKE_HOME/mode"\n'),
+                           ("sleep", "#!/bin/sh\n"),
+                           ("setsid", '#!/bin/sh\necho "$@" >> "$FAKE_HOME/arguments"\nexec "$@"\n'),
+                           ("xdg-open", "#!/bin/sh\n")):
             (self.dir / name).write_text(text)
             (self.dir / name).chmod(0o755)
         (self.dir / "clients").write_text('{"clients": []}')
         self.status({})
         self.env = {**os.environ, "PATH": f"{self.dir}:{os.environ['PATH']}", "FAKE_HOME": str(self.dir),
                     "XDG_CONFIG_HOME": str(self.dir / "config"), "XDG_STATE_HOME": str(self.dir / "state"),
-                    "OMARCHY_REX_LOCK": str(self.dir / "lock")}
+                    "XDG_RUNTIME_DIR": str(self.dir / "run"), "OMARCHY_REX_LOCK": str(self.dir / "lock")}
+        (self.dir / "run").mkdir()
         self.env.pop("OMARCHY_REX_SERVER", None)
         self.dropin = self.dir / "config/systemd/user/rex.service.d/tailscale.conf"
 
@@ -96,6 +111,66 @@ class Helper(unittest.TestCase):
         self.assertNotIn("allow-tailnet-members", self.calls())
         self.call("tailscale-off")
         self.assertFalse(self.dropin.exists())
+
+    def test_tailscale_off_says_so_when_a_restart_would_undo_it(self):
+        self.status({"tailscale": {"state": "disabled"}})
+        self.call("tailscale-on")
+        (self.dir / "no-reload").touch()
+        self.assertIn("did not reload", self.call("tailscale-off")["error"])
+        self.assertFalse(self.dropin.exists())
+        self.assertIn("did not reload", self.call("tailscale-off")["error"])  # The file is gone, the problem is not.
+        (self.dir / "no-reload").unlink()
+        (self.dir / "loaded").write_text("--tailscale --tailscale-hostname x")
+        self.assertIn("--tailscale in", self.call("tailscale-off")["error"])
+        (self.dir / "loaded").write_text("--log-format text --tailscale-hostname x")
+        self.assertEqual(self.call("tailscale-off"), {})
+        (self.dir / "no-reload").touch()
+        self.assertIn("did not reload", self.call("tailscale-on")["error"])
+
+    def test_sign_in_link_is_not_an_argument_and_goes_to_tailscale(self):
+        link = "https://login.tailscale.com/a/SECRET?a=1&b=2"
+        self.status({"tailscale": {"state": "needs_login", "auth_url": link}})
+        self.assertEqual(self.call("tailscale-login"), {})
+        for _ in range(50):
+            if (self.dir / "mode").exists() and not list((self.dir / "run").iterdir()):
+                break
+            time.sleep(0.1)
+        self.assertIn(link.replace("&", "&amp;"), (self.dir / "page").read_text())
+        self.assertEqual((self.dir / "mode").read_text().strip(), "600")
+        self.assertNotIn("SECRET", (self.dir / "opened").read_text() + (self.dir / "arguments").read_text())
+        self.assertEqual(list((self.dir / "run").iterdir()), [])
+        (self.dir / "opened").unlink()
+        for bad in ("http://login.tailscale.com/a/x", "https://login.tailscale.com.evil.example/a/x", "https://login.tailscale.com@evil.example/",
+                    "https://evil.example/login.tailscale.com", "https://login.tailscale.com:444/a/x", "javascript:alert(1)", "https://[bad"):
+            self.status({"tailscale": {"state": "needs_login", "auth_url": bad}})
+            self.assertIn("login.tailscale.com", self.call("tailscale-login")["error"], bad)
+        self.assertFalse((self.dir / "opened").exists())
+        self.assertEqual(list((self.dir / "run").iterdir()), [])
+
+    def uninstall(self):
+        for name, text in (("gum", '#!/bin/sh\ncase "$*" in *"Cut off"*) exit 1 ;; esac\n'), ("omarchy", "#!/bin/sh\n")):
+            (self.dir / name).write_text(text)
+            (self.dir / name).chmod(0o755)
+        return subprocess.run([str(PLUGIN / "bin/omarchy-rex"), "uninstall"], env=self.env, capture_output=True, text=True)
+
+    def test_uninstall_leaves_files_it_did_not_write(self):
+        config, state = self.dir / "config/omarchy-rex", self.dir / "state/omarchy-rex"
+        for extra in (False, True):
+            for folder in (config, state):
+                folder.mkdir(parents=True)
+                if extra:
+                    (folder / "notes.txt").write_text("mine")
+            for path in (config / "menu.toml", state / "menu-default.toml"):
+                path.write_text(menu.DEFAULT.read_text())
+            (state / "menu.json").write_text("{}")
+            result = self.uninstall()
+            self.assertEqual((result.returncode, result.stderr), (0, ""), result.stderr[-600:])
+            for folder in (config, state):
+                self.assertEqual([p.name for p in folder.iterdir()] if folder.exists() else None, ["notes.txt"] if extra else None)
+        (self.dir / "no-reload").touch()
+        result = self.uninstall()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("did not reload", result.stdout)
 
     def test_a_drop_in_somebody_else_wrote_is_kept(self):
         self.dropin.parent.mkdir(parents=True)
