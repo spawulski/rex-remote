@@ -10,7 +10,7 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN / "bin"))
 sys.dont_write_bytecode = True
-import agents, menu, pictures
+import agents, menu, pictures, rexpackage
 
 CID = "0a1b2c3d-0000-4000-8000-000000000001"
 ID = "nodekey:" + "a" * 64
@@ -187,7 +187,7 @@ class Config(unittest.TestCase):
             return menu.read_config(f.name)
 
     def test_default_is_valid(self):
-        self.assertEqual(len(menu.read_config(menu.DEFAULT)[1]), 6)
+        self.assertEqual(len(menu.read_config(menu.DEFAULT)[1]), 12)
 
     def test_mistakes_are_explained(self):
         for text, reason in [("", "no [[button]]"), ('[[button]]\nrun=["a"]', "no label"),
@@ -251,6 +251,83 @@ class Agents(unittest.TestCase):
         self.assertIn("manual", agents.resume_command("claude", CID))
 
 
+@unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+class RexPackage(unittest.TestCase):
+    """Rex's package source, in a made-up /etc, with a made-up pacman and a key of the test's own."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="rp"))
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.etc, tools = self.dir / "etc", self.dir / "tools"
+        (self.etc / "pacman.d").mkdir(parents=True)
+        (self.etc / "pacman.conf").write_text("[options]\nHoldPkg = pacman\n[core]\nServer = x")  # No new line at the end.
+        tools.mkdir()
+        log = 'echo "$(basename "$0") $*" >> "$RP/calls"\n'
+        for name, text in (("curl", log + 'while [ $# -gt 1 ]; do [ "$1" = -o ] && cp "$RP/key.asc" "$2"; shift; done\n'),
+                           ("sudo", 'echo sudo >> "$RP/calls"\nexec "$@"\n'), ("pacman-key", log),
+                           ("pacman", log + '[ "$1" != -Syy ] || cat "$3" > "$RP/only"\n[ "$1" != -Sl ] || echo "rex rex 1.0.1-1"\n'),
+                           ("pacman-conf", 'cat "$RP/etc/pacman.conf"\n')):
+            (tools / name).write_text("#!/bin/sh\n" + text)
+            (tools / name).chmod(0o755)
+        home = self.dir / "g"
+        home.mkdir(mode=0o700)
+        (home / "common.conf").touch()
+        gpg = ["gpg", "--homedir", str(home), "--batch", "--quiet", "--passphrase", ""]
+        for name in ("rex", "other"):
+            subprocess.run([*gpg, "--quick-gen-key", name, "ed25519", "cert"], check=True, capture_output=True)
+        subprocess.run([*gpg, "--armor", "--output", str(self.dir / "key.asc"), "--export"], check=True)
+        listed = subprocess.run([*gpg, "--with-colons", "--list-keys", "rex"], capture_output=True, text=True).stdout
+        self.key = next(line.split(":")[9] for line in listed.splitlines() if line.startswith("fpr"))
+        subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "all"])
+        for thing, name, value in ((rexpackage, "ETC", self.etc), (rexpackage, "KEY", self.key)):
+            self.addCleanup(setattr, thing, name, getattr(thing, name))
+            setattr(thing, name, value)
+        old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        os.environ.update(RP=str(self.dir), PATH=f"{tools}:{os.environ['PATH']}")
+
+    def calls(self):
+        return (self.dir / "calls").read_text()
+
+    def test_install_adds_the_source_once(self):
+        for _ in range(2):
+            rexpackage.install()
+        self.assertEqual((self.etc / "pacman.d/rex.conf").read_text(), rexpackage.SOURCE_FILE)
+        self.assertEqual((self.etc / "pacman.conf").read_text(),
+                         f"[options]\nHoldPkg = pacman\n[core]\nServer = x\n{rexpackage.INCLUDE}\n")
+        self.assertEqual((self.dir / "only").read_text(), f"[options]\nHoldPkg = pacman\n{rexpackage.INCLUDE}\n")
+        self.assertIn(f"pacman-key --lsign-key {self.key}\n", self.calls())
+        self.assertIn("pacman -S --needed --noconfirm rex/rex\n", self.calls())
+        self.assertNotIn("-Syu", self.calls())
+
+    def test_another_key_changes_nothing(self):
+        rexpackage.KEY = "0" * 40
+        with self.assertRaises(rexpackage.Failed):
+            rexpackage.install()
+        self.assertNotIn("sudo", self.calls())
+        self.assertFalse((self.etc / "pacman.d/rex.conf").exists())
+
+    def test_only_the_expected_key_is_used(self):
+        folder = self.dir / "w"
+        folder.mkdir()
+        found = subprocess.run(["gpg", "--homedir", str(self.dir / "g"), "--show-keys", "--with-colons", str(rexpackage.signing_key(folder))],
+                               capture_output=True, text=True).stdout
+        self.assertEqual([line.split(":")[9] for line in found.splitlines() if line.startswith("fpr")], [self.key])
+
+    def test_repair_puts_the_line_back_and_keeps_the_channel(self):
+        own = self.etc / "pacman.d/rex.conf"
+        own.write_text(rexpackage.SOURCE_FILE.replace("stable", "preview"))
+        self.assertTrue(rexpackage.dropped())
+        rexpackage.repair()
+        self.assertFalse(rexpackage.dropped())
+        self.assertIn("preview", own.read_text())
+        self.assertNotIn("pacman -S ", self.calls())
+        for bad in ("Optional TrustAll", "Never"):
+            own.write_text(rexpackage.SOURCE_FILE.replace("Required DatabaseRequired", bad))
+            with self.assertRaises(rexpackage.Failed):
+                rexpackage.repair()
+
+
 FAKE_AGENT = """#!/bin/bash
 echo "$(basename "$0") $*" >> "$OMARCHY_REX_TEST/ran"
 echo "$PWD" >> "$OMARCHY_REX_TEST/where"
@@ -294,7 +371,7 @@ class Setup(unittest.TestCase):
         self.shipped.write_text(menu.DEFAULT.read_text().replace("Say hello", "Say hi"))
         self.config.write_text(self.config.read_text().replace("Say hello", "Say hi"))
         title, buttons, projects, _ = self.run_it()
-        self.assertEqual((buttons[-1]["label"], projects), ("Say hello", ["~/code", "~/new"]))
+        self.assertEqual((buttons[9]["label"], projects), ("Say hello", ["~/code", "~/new"]))
 
     def test_new_buttons_arrive_after_a_git_update(self):
         """Then the installed plugin is the new version already, so setup compares with its own copy."""
@@ -303,7 +380,7 @@ class Setup(unittest.TestCase):
         for path in (known, self.config):
             path.write_text(path.read_text().replace("Say hello", "Say hi"))
         self.shipped.write_text(menu.DEFAULT.read_text())
-        self.assertEqual(self.run_it()[1][-1]["label"], "Say hello")
+        self.assertEqual(self.run_it()[1][9]["label"], "Say hello")
 
     def test_a_changed_menu_only_gains_the_folders(self):
         self.shipped.write_text(menu.DEFAULT.read_text())
@@ -326,7 +403,7 @@ class InRex(unittest.TestCase):
                      "PI_CODING_AGENT_DIR": str(self.dir / "omp")}
         tools = self.dir / "tools"
         tools.mkdir()
-        for name in ("claude", "omp"):
+        for name in ("claude", "omp", "nvim", "btop", "lazygit", "cliamp"):
             (tools / name).write_text(FAKE_AGENT)
         (tools / "omarchy-default-agent").write_text(
             '#!/bin/bash\n[[ $# == 0 ]] && echo claude && exit\n[[ $2 == claude || $2 == omp ]]\n')
@@ -448,11 +525,18 @@ class InRex(unittest.TestCase):
         self.assertEqual([x["label"] for x in self.sessions()], ["🎛️ Omarchy"])
         self.assertEqual(len(self.tabs()), 2)
 
-    def default_menu(self):
-        """The buttons that ship with the plugin, with two projects of the test's own."""
+    def default_menu(self, agents_first=True):
+        """The buttons that ship with the plugin, with two projects of the test's own.
+
+        The tests tap by number, so the ones about agents want those buttons first.
+        """
         for name in ("alpha", "Beta", ".hidden"):
             (self.dir / "code" / name).mkdir(parents=True)
-        self.config.write_text(menu.DEFAULT.read_text().replace('["~/Work"]', f'["{self.dir}/code"]', 1)
+        text = menu.DEFAULT.read_text()
+        first, start = text.index('[[button]]\nlabel = "Neovim"'), text.index('[[button]]\nlabel = "{agent}"')
+        if agents_first:
+            text = text[:first] + text[start:] + "\n" + text[first:start]
+        self.config.write_text(text.replace('["~/Work"]', f'["{self.dir}/code"]', 1)
                                .replace('projects = ["~/Work"]', f'projects = ["{self.dir}/code"]'))
 
     def pick(self, key, project):
@@ -524,6 +608,45 @@ class InRex(unittest.TestCase):
         self.start()
         self.assertEqual(self.helper("agents-ensure"), {"started": 1})
         self.assertEqual(list(json.loads((self.dir / "home/omarchy-rex/tabs.json").read_text())), [tabs[0]])
+
+    def test_apps_open_in_the_tapped_tab_and_come_back_after_a_restart(self):
+        self.default_menu(agents_first=False)
+        self.helper("menu-ensure")
+        self.until(lambda: "Neovim" in self.screen() and "Tap a button" in self.screen())
+        nvim = self.session()["block"]
+        self.assertEqual(self.pick("1", "Beta"), ["alpha", "Beta", f"{self.dir}/code"])
+        self.until(lambda: self.ran() == ["nvim ."])
+        self.assertEqual((self.dir / "where").read_text().split(), [f"{self.dir}/code/Beta"])
+        self.until(lambda: "Activity" in self.screen() and "Tap a button" in self.screen())
+        self.assertNotEqual(self.session()["block"], nvim)
+        self.tap("2")
+        self.until(lambda: len(self.ran()) == 2)
+        self.assertEqual((self.dir / "where").read_text().split()[-1], str(self.dir))
+        self.assertEqual([w["label"] for w in self.windows()], ["Omarchy menu", "Activity", "Neovim · Beta"])
+        projects = self.helper("project-list", str(self.dir / "code"))["projects"]
+        self.assertEqual([p["name"] for p in projects if p["minutes"] is not None], ["Beta"])  # Home is not a project.
+        (self.dir / "ran").unlink()
+        time.sleep(1)
+        self.stop()
+        self.start()
+        self.helper("menu-ensure")
+        self.assertEqual(self.helper("agents-ensure"), {"started": 2})
+        self.until(lambda: len(self.ran()) == 2)
+        self.assertEqual(sorted(x.strip() for x in self.ran()), ["btop", "nvim ."])
+        self.assertIn("not installed", self.helper("app-start", "X", "", "no-such-program")["error"])
+        self.assertIn("no folder", self.helper("app-start", "X", "/no/such/place", "bash")["error"])
+
+    def test_apps_that_are_not_installed_have_no_button(self):
+        self.config.write_text('[[button]]\nlabel="Gone"\napp=["no-such-program"]\n[[button]]\nlabel="Page"\n'
+                               'buttons=[{label="Also gone", app=["no-such-program"]}, {label="Here", app=["bash"]}]\n')
+        self.helper("menu-ensure")
+        self.until(lambda: "Page" in self.screen())
+        self.assertNotIn("Gone", self.screen())
+        self.tap("1")
+        self.until(lambda: "Here" in self.screen())
+        self.assertNotIn("Also gone", self.screen())
+        self.config.write_text('[[button]]\nlabel="Gone"\napp=["no-such-program"]\n')
+        self.until(lambda: "Nothing to show" in self.screen())
 
     def test_the_rule_for_omp_leaves_the_config_as_it_was(self):
         config = self.dir / "own.lua"

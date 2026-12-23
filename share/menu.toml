@@ -7,6 +7,10 @@
 # Each [[button]] needs a label and one of these:
 #
 #   run    = ["program", "argument"]      Run a command.
+#   app    = ["program", "argument"]      Open a terminal app, such as Neovim or btop, on
+#                                         your device. With folder = "ask" it asks which
+#                                         project to open it in, or name a folder, such as
+#                                         "~/Work/name". Hidden if it isn't installed.
 #   buttons = [ {label=..., run=...} ]    Open a page of more buttons.
 #   list   = [...]  with  pick = [...]    Open a page with one button for each
 #                                         line `list` prints. "{}" in `pick`
@@ -25,7 +29,8 @@
 #   resume = true                         Open a page with your recent Claude Code
 #                                         and OMP conversations.
 #
-# An agent takes over the tab you tapped, and this menu moves to a new first tab.
+# An app or agent takes over the tab you tapped, and this menu moves to a new first
+# tab. Close it, and its tab closes too.
 # Agents ask before they change anything if they can. The menu warns you before it
 # starts one that can't.
 #
@@ -38,9 +43,9 @@
 #   group   = "text"                      A heading. Neighbors with the same one go together.
 #   icon    = "star"                      robot, history, palette, coffee, lock, bell,
 #                                         folder, power, volume, music, camera, home,
-#                                         star, rocket, code, terminal, web, moon, sun,
-#                                         play, refresh, check, warning, or paste one
-#                                         character from a Nerd Font.
+#                                         star, rocket, code, terminal, neovim, git,
+#                                         activity, web, moon, sun, play, refresh, check,
+#                                         warning, or paste one character from a Nerd Font.
 #
 # Commands run as you, without a shell, so "~" and "|" don't work in them. For
 # those, use ["bash", "-c", "..."]. Anyone holding a paired device can tap these.
@@ -56,16 +61,52 @@ pictures = true
 projects = ["~/Work"]
 
 [[button]]
-label = "{agent}"
-agent = "each"
-group = "Agents"
+label = "Neovim"
+app = ["nvim", "."]
+folder = "ask"
+icon = "neovim"
+color = "green"
+group = "Apps"
 
 [[button]]
-label = "Resume"
-resume = true
-detail = "Recent conversations"
+label = "Activity"
+app = ["btop"]
+detail = "System monitor"
+icon = "activity"
+color = "red"
+group = "Apps"
+
+[[button]]
+label = "Git"
+app = ["lazygit"]
+folder = "ask"
+icon = "git"
+color = "yellow"
+group = "Apps"
+
+[[button]]
+label = "Terminal"
+app = ["bash"]
+folder = "ask"
+icon = "terminal"
+color = "blue"
+group = "Apps"
+
+[[button]]
+label = "Music"
+app = ["cliamp"]
+detail = "On the workstation"
+icon = "music"
 color = "magenta"
-group = "Agents"
+group = "Apps"
+
+[[button]]
+label = "About"
+app = ["bash", "-c", "fastfetch; read -rsn 1 -p 'Press a key to close this tab.'"]
+detail = "This computer"
+icon = "home"
+color = "cyan"
+group = "Apps"
 
 [[button]]
 label = "Theme"
@@ -81,7 +122,7 @@ label = "Stay awake"
 state = ["omarchy", "toggle", "idle", "status"]
 on = ["omarchy", "toggle", "idle", "stay-awake"]
 off = ["omarchy", "toggle", "idle", "allow-idle"]
-detail = "Keep the screen from locking"
+detail = "Screen stays on"
 icon = "coffee"
 color = "green"
 group = "Workstation"
@@ -104,3 +145,15 @@ detail = "Show a test notification"
 icon = "bell"
 color = "cyan"
 group = "Workstation"
+
+[[button]]
+label = "{agent}"
+agent = "each"
+group = "Agents"
+
+[[button]]
+label = "Resume"
+resume = true
+detail = "Recent conversations"
+color = "magenta"
+group = "Agents"

@@ -5,7 +5,7 @@ The buttons are pictures where the app can show them, and text where it can't. T
 the plugin while that file does not exist. Tap a button, or press its number.
 Colors come from the current Omarchy theme.
 """
-import fcntl, json, os, re, select, signal, subprocess, sys, termios, time, tomllib, tty
+import fcntl, json, os, re, select, shutil, signal, subprocess, sys, termios, time, tomllib, tty
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # Writing in the plugin's folder would reload the bar.
@@ -13,7 +13,7 @@ import pictures
 
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "omarchy-rex/menu.toml"
 DEFAULT = Path(__file__).resolve().parent.parent / "share/menu.toml"
-KINDS = ("run", "buttons", "list", "state", "agent", "agents", "resume")
+KINDS = ("run", "app", "buttons", "list", "state", "agent", "agents", "resume")
 HELPER = str(Path(__file__).resolve().parent / "omarchy-rex")
 
 MOUSE = re.compile(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
@@ -129,15 +129,15 @@ def check(button, where):
     kinds = [k for k in KINDS if k in button]
     if len(kinds) != 1:
         raise ValueError(f"{name} needs exactly one of: {', '.join(KINDS)}")
-    needs = {"run": ["run"], "list": ["list", "pick"], "state": ["state", "on", "off"]}
+    needs = {"run": ["run"], "app": ["app"], "list": ["list", "pick"], "state": ["state", "on", "off"]}
     for key in needs.get(kinds[0], []) + (["current"] if "current" in button else []):
         value = button.get(key)
         if not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value):
             raise ValueError(f'{name}: {key} must look like ["program", "argument"]')
     if "projects" in button:
         raise ValueError("projects must come before the first [[button]]")
-    if "folder" in button and (not isinstance(button["folder"], str) or not {"agent", "agents"} & {*button}):
-        raise ValueError(f'{name}: folder must look like "~/Work/name", on a button that starts an agent')
+    if "folder" in button and (not isinstance(button["folder"], str) or not {"app", "agent", "agents"} & {*button}):
+        raise ValueError(f'{name}: folder must look like "~/Work/name" or "ask", on a button that opens an app or an agent')
     for key in ("group", "icon", "detail"):
         if not isinstance(button.get(key, ""), str):
             raise ValueError(f'{name}: {key} must look like "text"')
@@ -227,8 +227,12 @@ class Menu:
             if b.get("agent") == "each":
                 items += [self.item({**b, "agent": a["id"]}, self.home) for a in self.agents]
             else:
-                items.append(self.item(b, self.home))
-        return title, items
+                items += self.usable([b], self.home)
+        return title, items or [Item("Nothing to show", self.say("None of the apps on these buttons are installed"), icon="warning")]
+
+    def usable(self, buttons, parent):
+        """Buttons for apps that are not installed are left out."""
+        return [self.item(b, parent) for b in buttons if "app" not in b or shutil.which(b["app"][0])]
 
     def back(self, parent):
         return Item("Back", lambda: self.go(parent), icon="back")
@@ -242,9 +246,16 @@ class Menu:
             return make(lambda: self.go(self.conversations(b, parent)), icon="history", end="next")
         if "agent" in b or "agents" in b:
             return self.agent_item(b, parent, make)
+        if "app" in b:
+            def start(folder=""):
+                self.opened(helper("app-start", label, folder, *b["app"]), self.home)
+            if b.get("folder") == "ask":
+                return make(self.ask_project(f"Open {label} in…", parent, lambda folder, *_: lambda: start(folder)),
+                            detail="Open in a project", icon="terminal", end="next")
+            return make(lambda: start(b.get("folder", "")), icon="terminal", end="next")
         if "buttons" in b:
             def page():
-                return label, [self.back(parent)] + [self.item(c, page) for c in b["buttons"]]
+                return label, [self.back(parent)] + self.usable(b["buttons"], page)
             return make(lambda: self.go(page), end="next")
         if "list" in b:
             now = run(*b["current"], read=True)[1] if "current" in b else ""
@@ -280,7 +291,7 @@ class Menu:
     def agent_detail(agent, b):
         if not agent["asks"]:
             return "May act without asking"
-        return f"Start in {b['folder']}" if "folder" in b else "Start in a project"
+        return f"Start in {b['folder']}" if b.get("folder", "ask") != "ask" else "Start in a project"
 
     def say(self, text):
         def act():
@@ -303,19 +314,24 @@ class Menu:
                 self.note = "It may act without asking you first."
             return show
 
+        return start(folder, folder, parent) if folder and folder != "ask" else \
+            self.ask_project(f"Start {agent['name']} in…", parent, start)
+
+    def ask_project(self, title, parent, start):
+        """Open a page with projects. `start` gets the folder, its name and this page, and returns what a tap does."""
         def pick():
-            return f"Start {agent['name']} in…", [self.back(parent)] + [
+            return title, [self.back(parent)] + [
                 Item(p["name"], start(p["folder"], p["name"], pick), "blue" if p["minutes"] is None else "green",
                      p["place"] if p["minutes"] is None else f"Used {ago(p['minutes'])}", "folder")
                 for p in helper("project-list", *self.config[2]).get("projects", [])]
 
-        def show_projects():
+        def show():
             self.go(pick)
             self.note = "Tap a project"
-        return start(folder, folder, parent) if folder else show_projects
+        return show
 
     def opened(self, result, parent):
-        """Hand this tab over to an agent, or say where the conversation is open already."""
+        """Hand this tab over to an app or agent, or say where the conversation is open already."""
         if "run" in result:
             self.lock.close()  # The new menu needs it.
             moved = helper("menu-beside", result["name"])

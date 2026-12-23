@@ -20,7 +20,7 @@ ICONS = {"robot": 0xF06A9, "history": 0xF02DA, "palette": 0xF03D8, "coffee": 0xF
          "folder": 0xF024B, "back": 0xF0141, "next": 0xF0142, "more": 0xF01D8, "power": 0xF0425, "volume": 0xF057E,
          "music": 0xF075A, "camera": 0xF0100, "home": 0xF02DC, "star": 0xF04CE, "rocket": 0xF0463, "code": 0xF0169,
          "terminal": 0xF018D, "web": 0xF059F, "moon": 0xF0594, "sun": 0xF0599, "play": 0xF040A, "refresh": 0xF0450,
-         "check": 0xF012C, "warning": 0xF0026}
+         "activity": 0xF0430, "git": 0xF062C, "neovim": 0xE6AE, "check": 0xF012C, "warning": 0xF0026}
 
 
 def mix(a, b, t):
