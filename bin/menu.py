@@ -138,7 +138,7 @@ def check(button, where):
         raise ValueError("projects must come before the first [[button]]")
     if "folder" in button and (not isinstance(button["folder"], str) or not {"app", "agent", "agents"} & {*button}):
         raise ValueError(f'{name}: folder must look like "~/Work/name" or "ask", on a button that opens an app or an agent')
-    for key in ("group", "icon", "detail"):
+    for key in ("group", "icon", "detail", "confirm"):
         if not isinstance(button.get(key, ""), str):
             raise ValueError(f'{name}: {key} must look like "text"')
     if len(button.get("icon", "")) > 1 and button["icon"] not in pictures.ICONS:
@@ -247,16 +247,16 @@ class Menu:
         if "agent" in b or "agents" in b:
             return self.agent_item(b, parent, make)
         if "app" in b:
-            def start(folder=""):
-                self.opened(helper("app-start", label, folder, *b["app"]), self.home)
+            def start(folder="", name="", back=parent):
+                return self.confirmed(b, lambda: self.opened(helper("app-start", label, folder, *b["app"]), self.home),
+                                      back, f"Open {label} in {name}?" if name else f"Open {label}?", "Open it")
             if b.get("folder") == "ask":
-                return make(self.ask_project(f"Open {label} in…", parent, lambda folder, *_: lambda: start(folder)),
-                            detail="Open in a project", icon="terminal", end="next")
-            return make(lambda: start(b.get("folder", "")), icon="terminal", end="next")
+                return make(self.ask_project(f"Open {label} in…", parent, start), detail="Open in a project", icon="terminal", end="next")
+            return make(start(b.get("folder", "")), icon="terminal", end="next")
         if "buttons" in b:
             def page():
                 return label, [self.back(parent)] + self.usable(b["buttons"], page)
-            return make(lambda: self.go(page), end="next")
+            return make(self.confirmed(b, lambda: self.go(page), parent, f"Open {label}?", "Open it"), end="next")
         if "list" in b:
             now = run(*b["current"], read=True)[1] if "current" in b else ""
 
@@ -275,12 +275,12 @@ class Menu:
     def agent_item(self, b, parent, make):
         def others():
             return b["label"], [self.back(parent)] + [
-                Item(a["name"], self.start_agent(a, others, b.get("folder")), detail=self.agent_detail(a, b), icon="robot", end="next")
+                Item(a["name"], self.start_agent(a, others, b), detail=self.agent_detail(a, b), icon="robot", end="next")
                 for a in helper("agent-list").get("agents", [])]
         if "agent" in b:
             one = [a for a in self.agents if a["id"] == b["agent"] or (b["agent"] == "default" and a["default"])]
             if one:
-                return make(self.start_agent(one[0], parent, b.get("folder")), b["label"].replace("{agent}", one[0]["name"]),
+                return make(self.start_agent(one[0], parent, b), b["label"].replace("{agent}", one[0]["name"]),
                             self.agent_detail(one[0], b), "robot", "next")
             if b["agent"] != "default":
                 return make(self.say(f"{b['agent']} is not installed"), b["label"].replace("{agent}", b["agent"]), "Not installed", "robot")
@@ -298,21 +298,14 @@ class Menu:
             self.note = text
         return act
 
-    def start_agent(self, agent, parent, folder=None):
+    def start_agent(self, agent, parent, b):
         """Ask which project to start in, unless the button already says so."""
+        folder = b.get("folder")
+
         def start(folder, name, back):
-            def act():
-                self.opened(helper("agent-start", agent["id"], folder), self.home)
-            if agent["asks"]:
-                return act
-
-            def ask():
-                return f"Start {agent['name']} in {name}?", [self.back(back), Item("Start it", act, "red", icon="play")]
-
-            def show():
-                self.go(ask)
-                self.note = "It may act without asking you first."
-            return show
+            return self.confirmed(b, lambda: self.opened(helper("agent-start", agent["id"], folder), self.home), back,
+                                  f"Start {agent['name']} in {name}?", "Start it",
+                                  "" if agent["asks"] else "It may act without asking you first.")
 
         return start(folder, folder, parent) if folder and folder != "ask" else \
             self.ask_project(f"Start {agent['name']} in…", parent, start)
@@ -352,11 +345,11 @@ class Menu:
             if not found:
                 self.note = "No conversations yet"
             return b["label"], [self.back(parent)] + [
-                Item(c["title"], self.resume(c, page), b.get("color", "blue"), f"{c['name']} · {c['folder']} · {ago(c['minutes'])}", "robot")
+                Item(c["title"], self.resume(c, page, b), b.get("color", "blue"), f"{c['name']} · {c['folder']} · {ago(c['minutes'])}", "robot")
                 for c in found]
         return page
 
-    def resume(self, c, parent):
+    def resume(self, c, parent, b):
         def act(*anyway):
             result = helper("agent-resume", c["agent"], c["id"], *anyway)
             if result.get("elsewhere"):
@@ -367,22 +360,32 @@ class Menu:
 
         def ask():
             return c["title"], [self.back(parent), Item("Open it here anyway", lambda: act("--anyway"), "red", icon="warning")]
-        return act
+        return self.confirmed(b, act, parent, c["title"], "Open it")
 
     def action(self, command, b, parent):
         def act():
             ok, _ = run(*command)
             self.go(parent, keep_page=True)
             self.note = b.get("done", "Done") if ok else f"{b['label']} failed"
-        if "confirm" not in b:
+        return self.confirmed(b, act, parent, b["label"] + "?", b["label"])
+
+    def confirmed(self, b, act, parent, title, label, warning=""):
+        """What a tap does: `act`, or first a page that asks, if the button has `confirm` or there is a warning.
+
+        Everything a button can start goes through here, so that `confirm` works on all of them.
+        """
+        text = b.get("confirm", "")
+        note = text or warning
+        if not note:
             return act
 
         def ask():
-            return b["label"] + "?", [self.back(parent), Item(b["label"], act, b.get("color", "blue"), icon=b.get("icon", ""))]
+            return title, [self.back(parent), Item(label, act, "red" if warning else b.get("color", "blue"),
+                                                     warning if text else "", b.get("icon") or "play")]
 
         def show():
             self.go(ask)
-            self.note = b["confirm"]
+            self.note = note
         return show
 
     def go(self, screen, keep_page=False):

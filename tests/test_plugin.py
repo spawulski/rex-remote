@@ -636,6 +636,47 @@ class InRex(unittest.TestCase):
         self.assertIn("not installed", self.helper("app-start", "X", "", "no-such-program")["error"])
         self.assertIn("no folder", self.helper("app-start", "X", "/no/such/place", "bash")["error"])
 
+    def test_confirm_asks_before_every_kind_of_button(self):
+        self.default_menu()
+        self.conversation()
+        alpha = f"{self.dir}/code/alpha"
+        kinds = {  # The button, and what to tap before it asks.
+            "app, fixed": ('app=["btop"]', []),
+            "app, folder": (f'app=["btop"]\nfolder="{alpha}"', []),
+            "app, picker": ('app=["nvim"]\nfolder="ask"', ["alpha"]),
+            "agent, fixed": (f'agent="claude"\nfolder="{alpha}"', []),
+            "agent, picker": ('agent="claude"', ["alpha"]),
+            "agents": ('agents=true', ["Claude Code", "alpha"]),
+            "resume": ("resume=true", ["Fix the login"]),
+            "run": (f'run=["touch", "{self.touched}"]', []),
+            "list": (f'list=["echo", "one"]\npick=["touch", "{self.touched}"]', ["one"]),
+            "state": (f'state=["echo", "off"]\non=["touch", "{self.touched}"]\noff=["true"]', []),
+            "buttons": (f'buttons=[{{label="Inside", run=["touch", "{self.touched}"]}}]', []),
+        }
+        head = f'projects=["{self.dir}/code"]\npictures=false\n'
+        started = False
+        for name, (button, taps) in kinds.items():
+            with self.subTest(name):
+                (self.dir / "ran").unlink(missing_ok=True)
+                self.touched.unlink(missing_ok=True)
+                self.config.write_text(f'{head}title="{name}"\n[[button]]\nlabel="Go"\nconfirm="Really?"\n{button}\n')
+                started = started or self.helper("menu-ensure")
+                self.until(lambda: name in self.screen() and "Tap a button" in self.screen())
+                self.tap("1")
+                for label in taps:
+                    self.until(lambda: label in self.screen() and "Back" in self.screen() and "Working" not in self.screen())
+                    if label == "alpha":
+                        at = [p["name"] for p in self.helper("project-list", f"{self.dir}/code")["projects"]].index(label) + 2
+                    else:
+                        at = 2
+                    self.tap(str(at))
+                self.until(lambda: "Really?" in self.screen())
+                time.sleep(0.5)
+                self.assertEqual((self.ran(), self.touched.exists()), ([], False))
+                self.assertNotIn("Inside", self.screen())
+                self.tap("2")
+                self.until(lambda: self.ran() or self.touched.exists() or "Inside" in self.screen())
+
     def test_apps_that_are_not_installed_have_no_button(self):
         self.config.write_text('[[button]]\nlabel="Gone"\napp=["no-such-program"]\n[[button]]\nlabel="Page"\n'
                                'buttons=[{label="Also gone", app=["no-such-program"]}, {label="Here", app=["bash"]}]\n')

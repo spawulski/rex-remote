@@ -36,7 +36,8 @@
 #
 # Any button can also have:
 #
-#   confirm = "text"                      Ask first, and show this text.
+#   confirm = "text"                      Ask first, and show this text. If the button also
+#                                         asks for a project, this comes after that.
 #   color   = "blue"                      blue, green, red, yellow, magenta, cyan
 #   done    = "text"                      What to show when it worked.
 #   detail  = "text"                      A second line under the label.
