@@ -68,12 +68,16 @@ def signing_key(folder):
 
 def add_source(folder):
     """Make pacman trust the key and use the source. Safe to run again."""
-    key, source, own = signing_key(folder), folder / "rex.conf", ETC / "pacman.d/rex.conf"
+    source, own = folder / "rex.conf", ETC / "pacman.d/rex.conf"
+    if not included() and "rex" in output("pacman-conf", "--repo-list").split():
+        # A second one with that name would stop pacman from working at all.
+        raise Failed("pacman already has a package source called rex, so it was left alone")
     if own.exists():  # Another release channel is the person's own choice, so it stays.
         text = [line.strip() for line in own.read_text().splitlines() if line.strip() and not line.strip().startswith("#")]
         if len(text) != 3 or text[:2] != SOURCE_FILE.splitlines()[:2] or \
                 not re.fullmatch(re.escape(f"Server = {SOURCE}/arch/") + r"(stable|preview|snapshot)/\$arch", text[2]):
             raise Failed(f"{own} is not as Rex's installer writes it, so it was left alone")
+    key = signing_key(folder)
     step("Letting pacman trust that key", "sudo", "pacman-key", "--init")
     for args in (("--add", str(key)), ("--lsign-key", KEY)):
         if subprocess.run(["sudo", "pacman-key", *args]).returncode:

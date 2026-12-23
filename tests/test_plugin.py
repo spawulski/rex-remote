@@ -266,7 +266,7 @@ class RexPackage(unittest.TestCase):
         for name, text in (("curl", log + 'while [ $# -gt 1 ]; do [ "$1" = -o ] && cp "$RP/key.asc" "$2"; shift; done\n'),
                            ("sudo", 'echo sudo >> "$RP/calls"\nexec "$@"\n'), ("pacman-key", log),
                            ("pacman", log + '[ "$1" != -Syy ] || cat "$3" > "$RP/only"\n[ "$1" != -Sl ] || echo "rex rex 1.0.1-1"\n'),
-                           ("pacman-conf", 'cat "$RP/etc/pacman.conf"\n')):
+                           ("pacman-conf", '[ "$1" = --repo-list ] && { cat "$RP/repos" 2>/dev/null; exit 0; }\ncat "$RP/etc/pacman.conf"\n')):
             (tools / name).write_text("#!/bin/sh\n" + text)
             (tools / name).chmod(0o755)
         home = self.dir / "g"
@@ -306,6 +306,14 @@ class RexPackage(unittest.TestCase):
             rexpackage.install()
         self.assertNotIn("sudo", self.calls())
         self.assertFalse((self.etc / "pacman.d/rex.conf").exists())
+
+    def test_another_source_called_rex_is_left_alone(self):
+        (self.dir / "repos").write_text("core\nrex\n")
+        before = (self.etc / "pacman.conf").read_text()
+        with self.assertRaises(rexpackage.Failed):
+            rexpackage.install()
+        self.assertEqual((self.etc / "pacman.conf").read_text(), before)
+        self.assertFalse((self.dir / "calls").exists())
 
     def test_only_the_expected_key_is_used(self):
         folder = self.dir / "w"
@@ -676,6 +684,43 @@ class InRex(unittest.TestCase):
                 self.assertNotIn("Inside", self.screen())
                 self.tap("2")
                 self.until(lambda: self.ran() or self.touched.exists() or "Inside" in self.screen())
+
+    def test_confirm_without_a_text_still_asks(self):
+        for i, value in enumerate(('""', '"  "', "true")):
+            for kind in (f'run=["touch", "{self.touched}"]', 'app=["btop"]'):
+                with self.subTest(value + kind):
+                    self.config.write_text(f'title="T{i}{kind[:3]}"\n[[button]]\nlabel="Go"\nconfirm={value}\n{kind}\n')
+                    self.helper("menu-ensure")
+                    self.until(lambda: f"T{i}{kind[:3]}" in self.screen())
+                    self.tap("1")
+                    self.until(lambda: "Are you sure?" in self.screen())
+                    self.assertEqual((self.ran(), self.touched.exists()), ([], False))
+
+    def test_what_needed_a_confirmation_stays_closed_after_a_restart(self):
+        for button in ('app=["btop"]', f'agent="claude"\nfolder="{self.dir}"'):
+            self.config.write_text(f'[[button]]\nlabel="Go"\nconfirm="Really?"\n{button}\n')
+            self.helper("menu-ensure")
+            self.until(lambda: "Go" in self.screen() and "Tap a button" in self.screen())
+            self.tap("1")
+            self.until(lambda: "Really?" in self.screen())
+            self.tap("2")
+            self.until(lambda: len(self.ran()) == 1)
+            time.sleep(1)
+            self.stop()
+            (self.dir / "ran").unlink()
+            self.start()
+            self.helper("menu-ensure")
+            self.assertEqual(self.helper("agents-ensure"), {"started": 0})
+            self.assertEqual(self.ran(), [])
+
+    def test_agents_on_a_page_of_buttons(self):
+        self.config.write_text(f'[[button]]\nlabel="Page"\nbuttons=[{{label="{{agent}}", agent="each", folder="{self.dir}"}}]\n')
+        self.helper("menu-ensure")
+        self.until(lambda: "Page" in self.screen())
+        self.tap("1")
+        self.until(lambda: "Claude Code" in self.screen() and "Oh My Pi" in self.screen())
+        self.tap("3")
+        self.until(lambda: self.ran() == ["omp --approval-mode always-ask"])
 
     def test_apps_that_are_not_installed_have_no_button(self):
         self.config.write_text('[[button]]\nlabel="Gone"\napp=["no-such-program"]\n[[button]]\nlabel="Page"\n'

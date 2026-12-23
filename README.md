@@ -113,7 +113,7 @@ Omarchy starts agents in modes that approve their own actions. From the menu, Cl
 
 ## After a restart
 
-Rex brings back its sessions and tabs, and this plugin starts the button menu again. Apps that you opened from the menu start again in the same tab and folder. Save your work first: they start fresh.
+Rex brings back its sessions and tabs, and this plugin starts the button menu again. Apps that you opened from the menu start again in the same tab and folder. Save your work first: they start fresh. An app or agent from a button with `confirm` is not started again, because nobody would confirm it.
 
 Claude Code and Oh My Pi come back in the same conversation. If you hadn't said anything yet, the agent starts fresh. Oh My Pi also continues what it was doing when the computer stopped. Other agents start fresh if Rex can't reopen them; look in that agent's own list for the old conversation.
 
@@ -129,7 +129,7 @@ The menu restarts by itself. If you never changed your buttons, you also get the
 
 Use this and not only `omarchy plugin remove`, which leaves the menu's service behind.
 
-It asks whether to also cut off every device and stop Rex. If you keep Rex, **your paired devices can still connect**.
+It asks whether to also cut off every device and stop Rex. If you keep Rex, **your paired devices can still connect**. The `rex` package, its package source and its signing key stay installed either way.
 
 ## Work on it
 

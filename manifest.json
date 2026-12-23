@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.spawulski.rex-remote",
   "name": "Rex Remote",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "author": "spawulski",
   "license": "MIT",
   "description": "Rex on Omarchy: use your desktop from your phone or tablet",

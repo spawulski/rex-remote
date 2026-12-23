@@ -138,7 +138,7 @@ def check(button, where):
         raise ValueError("projects must come before the first [[button]]")
     if "folder" in button and (not isinstance(button["folder"], str) or not {"app", "agent", "agents"} & {*button}):
         raise ValueError(f'{name}: folder must look like "~/Work/name" or "ask", on a button that opens an app or an agent')
-    for key in ("group", "icon", "detail", "confirm"):
+    for key in ("group", "icon", "detail"):
         if not isinstance(button.get(key, ""), str):
             raise ValueError(f'{name}: {key} must look like "text"')
     if len(button.get("icon", "")) > 1 and button["icon"] not in pictures.ICONS:
@@ -178,6 +178,15 @@ def is_on(output):
     except ValueError:
         pass
     return output.strip().lower() in ("on", "true", "yes", "1", "enabled")
+
+
+def has_agent(button):
+    return "agent" in button or any(has_agent(b) for b in button.get("buttons", []))
+
+
+def once(button):
+    """What starts after a confirmation must not start again by itself after a restart."""
+    return ["--once"] if "confirm" in button else []
 
 
 class Menu:
@@ -221,18 +230,19 @@ class Menu:
     # Each screen returns (title, [Item]).
     def home(self):
         title, buttons = self.config[:2]
-        items = []
-        self.agents = helper("agent-list").get("agents", []) if any("agent" in b for b in buttons) else []
-        for b in buttons:
-            if b.get("agent") == "each":
-                items += [self.item({**b, "agent": a["id"]}, self.home) for a in self.agents]
-            else:
-                items += self.usable([b], self.home)
+        self.agents = helper("agent-list").get("agents", []) if any(has_agent(b) for b in buttons) else []
+        items = self.usable(buttons, self.home)
         return title, items or [Item("Nothing to show", self.say("None of the apps on these buttons are installed"), icon="warning")]
 
     def usable(self, buttons, parent):
-        """Buttons for apps that are not installed are left out."""
-        return [self.item(b, parent) for b in buttons if "app" not in b or shutil.which(b["app"][0])]
+        """One button for each agent if it says so, and none for an app that is not installed."""
+        items = []
+        for b in buttons:
+            if b.get("agent") == "each":
+                items += [self.item({**b, "agent": a["id"]}, parent) for a in self.agents]
+            elif "app" not in b or shutil.which(b["app"][0]):
+                items.append(self.item(b, parent))
+        return items
 
     def back(self, parent):
         return Item("Back", lambda: self.go(parent), icon="back")
@@ -248,7 +258,7 @@ class Menu:
             return self.agent_item(b, parent, make)
         if "app" in b:
             def start(folder="", name="", back=parent):
-                return self.confirmed(b, lambda: self.opened(helper("app-start", label, folder, *b["app"]), self.home),
+                return self.confirmed(b, lambda: self.opened(helper("app-start", *once(b), label, folder, *b["app"]), self.home),
                                       back, f"Open {label} in {name}?" if name else f"Open {label}?", "Open it")
             if b.get("folder") == "ask":
                 return make(self.ask_project(f"Open {label} in…", parent, start), detail="Open in a project", icon="terminal", end="next")
@@ -303,7 +313,7 @@ class Menu:
         folder = b.get("folder")
 
         def start(folder, name, back):
-            return self.confirmed(b, lambda: self.opened(helper("agent-start", agent["id"], folder), self.home), back,
+            return self.confirmed(b, lambda: self.opened(helper("agent-start", *once(b), agent["id"], folder), self.home), back,
                                   f"Start {agent['name']} in {name}?", "Start it",
                                   "" if agent["asks"] else "It may act without asking you first.")
 
@@ -351,7 +361,7 @@ class Menu:
 
     def resume(self, c, parent, b):
         def act(*anyway):
-            result = helper("agent-resume", c["agent"], c["id"], *anyway)
+            result = helper("agent-resume", *once(b), c["agent"], c["id"], *anyway)
             if result.get("elsewhere"):
                 self.go(ask)
                 self.note = "It is open in another window. Close it there first."
@@ -373,11 +383,13 @@ class Menu:
         """What a tap does: `act`, or first a page that asks, if the button has `confirm` or there is a warning.
 
         Everything a button can start goes through here, so that `confirm` works on all of them.
+        Having the key is what counts: without a text of its own, the page asks in general words.
         """
-        text = b.get("confirm", "")
-        note = text or warning
-        if not note:
+        if "confirm" not in b and not warning:
             return act
+        text = b.get("confirm")
+        text = text if isinstance(text, str) and text.strip() else ""
+        note = text or warning or "Are you sure?"
 
         def ask():
             return title, [self.back(parent), Item(label, act, "red" if warning else b.get("color", "blue"),

@@ -378,8 +378,9 @@ def launch(what, command, folder, name, in_project=True):
         STATE.mkdir(parents=True, exist_ok=True)
         (STATE / "folders.json").write_text(json.dumps({folder: time.time(), **dict(list(used.items())[:30])}) + "\n")
         name = f"{name} · {agents.project_name(folder)}"
-    # A shell needs no help: Rex brings that back by itself.
-    if os.environ.get("REX_BLOCK") and os.path.basename(command[0]) not in SHELLS:
+    # A shell needs no help: Rex brings that back by itself. And --once is for a button that asks
+    # for a confirmation, which nobody would give after a restart.
+    if os.environ.get("REX_BLOCK") and os.path.basename(command[0]) not in SHELLS and not ONCE:
         keep_tabs({**tab_records(), os.environ["REX_BLOCK"]: {**what, "folder": folder, "name": name}})
     return {"run": command, "folder": folder, "name": name}
 
@@ -407,7 +408,7 @@ def tab_records():
     """What the menu started in each tab, for after a restart."""
     def valid(r):
         return r["folder"] and r["name"] and (r["agent"] in agents.AGENTS if "agent" in r else
-                                              r["run"] and all(isinstance(a, str) for a in r["run"]))
+                                              isinstance(r["run"], list) and r["run"] and all(isinstance(a, str) for a in r["run"]))
     try:
         records = json.loads((STATE / "tabs.json").read_text())
         return {b: r for b, r in records.items() if valid(r)}
@@ -422,6 +423,7 @@ def keep_tabs(records):
     fresh.replace(STATE / "tabs.json")
 
 
+ONCE = False
 SHELLS = {"bash", "zsh", "fish", "sh", "dash", "nu", "nushell", "ksh"}
 
 
@@ -839,8 +841,9 @@ def remove_rules():
     path = Path(rex_config()["path"])
     if path.exists() and RULES_START in (old := path.read_text()):
         text = RULES.sub("\n", old).strip("\n")
-        write_rules(path, text + "\n") if text else path.unlink()
-        run(*rex_command("config", "reload"))
+        path.write_text(text + "\n") if text else path.unlink()
+        if run(*rex_command("config", "reload")).returncode:
+            raise Failed("Rex did not read its config file again, so it keeps the rule until it restarts")
 
 
 def menu_unit(helper):
@@ -889,7 +892,10 @@ COMMANDS = {
 
 
 def main():
+    global ONCE
     name, *args = sys.argv[1:] or ["help"]
+    if args[:1] == ["--once"]:
+        ONCE, args = True, args[1:]
     if name in ("setup", "uninstall"):
         try:
             {"setup": setup, "uninstall": uninstall}[name]()
