@@ -113,7 +113,9 @@ Omarchy starts agents in modes that approve their own actions. From the menu, Cl
 
 ## After a restart
 
-Rex brings back its sessions and tabs, and this plugin starts the button menu again. Apps that you opened from the menu start again in the same tab and folder. Save your work first: they start fresh. An app or agent from a button with `confirm` is not started again, because nobody would confirm it.
+Rex brings back its sessions and tabs, and this plugin starts the button menu again. Apps that you opened from the menu start again in the same tab and folder. Save your work first: they start fresh. This plugin does not start an app or agent from a button with `confirm` again, because nobody would confirm it.
+
+**Rex itself can still reopen an agent's conversation, without asking, also if its button has `confirm`.** Rex does this through its [session restore](https://www.superlogical.com/rex/docs/features/session-restore), for agents that report their conversation and that it has a rule for. Today that is Claude Code, and Oh My Pi through the rule that setup adds. To stop it for Claude Code, add `rex.set("resume.trust.claude", false)` to `~/.config/rex/init.lua`. This applies to every Claude Code conversation in Rex, not only to those from the menu.
 
 Claude Code and Oh My Pi come back in the same conversation. If you hadn't said anything yet, the agent starts fresh. Oh My Pi also continues what it was doing when the computer stopped. Other agents start fresh if Rex can't reopen them; look in that agent's own list for the old conversation.
 

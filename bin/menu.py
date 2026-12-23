@@ -185,7 +185,7 @@ def has_agent(button):
 
 
 def once(button):
-    """What starts after a confirmation must not start again by itself after a restart."""
+    """This plugin doesn't start again after a restart what needed a confirmation. Rex's own restore still may."""
     return ["--once"] if "confirm" in button else []
 
 
